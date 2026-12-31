@@ -8833,7 +8833,7 @@ function Start-WindowsHeroGui {
         'LblRamHdr','ExpoBadge','TxtExpoChip','TxtRamTotal','TxtRamFree','ColRamFill','ColRamRest','BarRamFill','TxtStorage',
         'LblNetHdr','ConnModeBadge','TxtConnModeChip','TxtNetSummary','TxtTcpStatus',
         'BadgeVbs','TxtVbsChip','BadgeDefender','TxtDefChip','BadgeFaceit','TxtFaceitChip',
-        'AuditSummaryBadge','TxtAuditCounts','AuditListWell','LstChecklist','BtnTabAudit','BtnTabBloat','BtnOpenUninstall','PanelBloat','TxtBloatSummary','LstBloat',
+        'AuditSummaryBadge','TxtAuditCounts','AuditListWell','LstChecklist','BtnTabAudit','BtnTabBloat','BtnOpenUninstall','BtnRescan','PanelBloat','TxtBloatSummary','LstBloat',
         'LblLogHdr','BaselineBadge','TxtBaselineChip','TxtLog',
         'CardGpuOc','LblOcTitle','OcStatusBadge','LblOcOnly','TxtOcMatched','TxtOcCurve','TxtOcNote','TxtAbStatus','GridOcButtons',
         'BtnSmartOc','BtnRevertOc','LblMatchHdr',
@@ -10506,7 +10506,7 @@ function Start-WindowsHeroGui {
 
         $canClick = (-not $state.Busy)
         foreach ($btnName in @('BtnOptimizeAll','BtnCustomize','BtnRescan','BtnRevertAll','BtnSteamAffinity','BtnMatchMode','BtnCleanCaches','BtnRevertGameVideo','BtnNetOptimize','BtnBiosRefresh')) {
-            $ctl[$btnName].IsEnabled = $canClick
+            if ($ctl[$btnName]) { $ctl[$btnName].IsEnabled = $canClick }
         }
         if ($state.Snapshot) {
             $canOc = ($canClick -and [bool]$state.Snapshot.Gpu.SupportsAutoOc)
