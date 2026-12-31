@@ -4800,6 +4800,133 @@ public static class WindowsHeroMouseApi {
     return "[OK] Factory Revert complete! Reboot once to finish restoring."
 }
 
+function Invoke-RevertGameVideoConfigsAction([object]$LogQueue = $null) {
+    # Restores ONLY CS2 / Competitive FPS game video configs, launch options, per-game GPU/DPI prefs & NVIDIA DRS
+    # Keeps ALL Windows 11, Network/BBRv2, Services, Privacy & GPU Auto-OC optimizations 100% intact!
+    Write-AppLog "=== Restoring CS2 & Competitive FPS Video/Launch Configs Only ===" $LogQueue
+    $dataDir = Join-Path $env:USERPROFILE 'WindowsHero'
+    $bakPath = Join-Path $dataDir 'baseline_backup.json'
+    $restoredFiles = 0
+    $restoredReg   = 0
+
+    $restoreStrSafe = {
+        param($path, $name, $val)
+        if (-not (Test-Path $path)) { return }
+        if ($null -eq $val) { Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue }
+        else { Set-ItemProperty -Path $path -Name $name -Value ([string]$val) -Type String -Force -ErrorAction SilentlyContinue }
+    }
+
+    # 1. Restore cs2_video.txt & localconfig.vdf from baseline_backup.json (or direct cs2_config_backup folder fallback)
+    $bak = $null
+    if (Test-Path $bakPath) {
+        try { $bak = Get-Content -Path $bakPath -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+    }
+
+    if ($bak -and $bak.Cs2ConfigFiles) {
+        foreach ($cf in $bak.Cs2ConfigFiles) {
+            if ($cf.BackupPath -and (Test-Path $cf.BackupPath) -and $cf.OrigPath) {
+                Copy-Item -Path $cf.BackupPath -Destination $cf.OrigPath -Force -ErrorAction SilentlyContinue
+                $restoredFiles++
+            }
+        }
+    }
+    if ($restoredFiles -eq 0) {
+        # Fallback: scan cs2_config_backup\<steamId>\ directly (handles migrated/pre-existing backups)
+        $cs2Paths = Get-SteamAndCs2Paths
+        if ($cs2Paths.SteamDir) {
+            $udDir = Join-Path $cs2Paths.SteamDir 'userdata'
+            foreach ($candRoot in @((Join-Path $dataDir 'cs2_config_backup'), (Join-Path (Join-Path $env:USERPROFILE 'WinCS2Lab') 'cs2_config_backup'))) {
+                if (-not (Test-Path $candRoot)) { continue }
+                foreach ($sidDir in @(Get-ChildItem -Path $candRoot -Directory -ErrorAction SilentlyContinue)) {
+                    $sid = $sidDir.Name
+                    $vfSrc = Join-Path $sidDir.FullName 'cs2_video.txt'
+                    $vfDst = Join-Path $udDir "$sid\730\local\cfg\cs2_video.txt"
+                    if ((Test-Path $vfSrc) -and (Test-Path (Split-Path $vfDst -Parent))) {
+                        Copy-Item -Path $vfSrc -Destination $vfDst -Force -ErrorAction SilentlyContinue
+                        $restoredFiles++
+                    }
+                    $lcSrc = Join-Path $sidDir.FullName 'localconfig.vdf'
+                    $lcDst = Join-Path $udDir "$sid\config\localconfig.vdf"
+                    if ((Test-Path $lcSrc) -and (Test-Path (Split-Path $lcDst -Parent))) {
+                        Copy-Item -Path $lcSrc -Destination $lcDst -Force -ErrorAction SilentlyContinue
+                        $restoredFiles++
+                    }
+                }
+                if ($restoredFiles -gt 0) { break }
+            }
+        }
+    }
+
+    # 2. Restore per-game DirectX GPU Preferences, High DPI Scaling Layers & cs2.exe IFEO CPU Priority (requires Admin for HKLM)
+    if ($bak) {
+        $us = $bak.UserSettings
+        if ($us) {
+            if (($us.PSObject.Properties.Name -contains 'GameGpuPreferences') -and $us.GameGpuPreferences) {
+                foreach ($gpProp in $us.GameGpuPreferences.PSObject.Properties) {
+                    & $restoreStrSafe 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $gpProp.Name $gpProp.Value
+                    $restoredReg++
+                }
+            } elseif ($us.Cs2Exe) {
+                & $restoreStrSafe 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $us.Cs2Exe $us.Cs2GpuPreference
+                $restoredReg++
+            }
+        }
+        $ks = $bak.KernelAndSystem
+        if ($ks -and (Test-IsAdmin)) {
+            $ifeoCs2Perf = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\cs2.exe\PerfOptions'
+            if ($ks.PSObject.Properties.Name -contains 'Cs2CpuPriorityClass') {
+                if ($null -eq $ks.Cs2CpuPriorityClass) {
+                    if (Test-Path $ifeoCs2Perf) { Remove-ItemProperty -Path $ifeoCs2Perf -Name 'CpuPriorityClass' -ErrorAction SilentlyContinue }
+                } else {
+                    if (-not (Test-Path $ifeoCs2Perf)) { New-Item -Path $ifeoCs2Perf -Force -ErrorAction SilentlyContinue | Out-Null }
+                    Set-ItemProperty -Path $ifeoCs2Perf -Name 'CpuPriorityClass' -Value ([int]$ks.Cs2CpuPriorityClass) -Type DWord -Force -ErrorAction SilentlyContinue
+                }
+                $restoredReg++
+            }
+            $layersRev = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
+            if (Test-Path $layersRev) {
+                if (($ks.PSObject.Properties.Name -contains 'GameAppCompatLayers') -and $ks.GameAppCompatLayers) {
+                    foreach ($lpProp in $ks.GameAppCompatLayers.PSObject.Properties) {
+                        $existingL = (Get-ItemProperty -Path $layersRev -ErrorAction SilentlyContinue).PSObject.Properties |
+                            Where-Object { $_.Name -ieq $lpProp.Name } | Select-Object -First 1
+                        $lName = if ($existingL) { $existingL.Name } else { $lpProp.Name }
+                        if ($null -eq $lpProp.Value) { Remove-ItemProperty -Path $layersRev -Name $lName -ErrorAction SilentlyContinue }
+                        else { Set-ItemProperty -Path $layersRev -Name $lName -Value ([string]$lpProp.Value) -Type String -Force -ErrorAction SilentlyContinue }
+                        $restoredReg++
+                    }
+                } elseif ($us -and $us.Cs2Exe -and ($ks.PSObject.Properties.Name -contains 'Cs2AppCompatLayers')) {
+                    $existingL = (Get-ItemProperty -Path $layersRev -ErrorAction SilentlyContinue).PSObject.Properties |
+                        Where-Object { $_.Name -ieq $us.Cs2Exe } | Select-Object -First 1
+                    $lName = if ($existingL) { $existingL.Name } else { $us.Cs2Exe }
+                    if ($null -eq $ks.Cs2AppCompatLayers) { Remove-ItemProperty -Path $layersRev -Name $lName -ErrorAction SilentlyContinue }
+                    else { Set-ItemProperty -Path $layersRev -Name $lName -Value ([string]$ks.Cs2AppCompatLayers) -Type String -Force -ErrorAction SilentlyContinue }
+                    $restoredReg++
+                }
+            }
+        }
+    }
+
+    # 3. Restore NVIDIA DRS game profile database backup if present (Admin)
+    if (Test-IsAdmin) {
+        $drsBakDir = Join-Path $dataDir 'nvidia_drs_backup'
+        if ((Test-Path $drsBakDir) -and (Test-Path 'C:\ProgramData\NVIDIA Corporation\Drs')) {
+            $drsFiles = Get-ChildItem -Path $drsBakDir -Filter 'nvdrsdb*.bin' -ErrorAction SilentlyContinue
+            if ($drsFiles) {
+                Copy-Item -Path $drsFiles.FullName -Destination 'C:\ProgramData\NVIDIA Corporation\Drs\' -Force -ErrorAction SilentlyContinue
+                $restoredReg++
+                Write-AppLog "[OK] Restored original NVIDIA DRS game profile database." $LogQueue
+            }
+        }
+    }
+
+    if ($restoredFiles -eq 0 -and $restoredReg -eq 0) {
+        Write-AppLog "[INFO] No backed-up game video configs found yet (run 1-Click Optimize first to create your locked backup)." $LogQueue
+        return "[INFO] No backed-up game video configs found yet."
+    }
+    Write-AppLog "[OK] Restored $restoredFiles game config file(s) & $restoredReg per-game video/DPI/DRS setting(s). Windows 11, Network & GPU OC untouched!" $LogQueue
+    return "[OK] Restored CS2/FPS video & launch configs ($restoredFiles files, $restoredReg settings; Win11/Net untouched)!"
+}
+
 #endregion
 
 #region --- Intelligent 1-Click NVIDIA Auto-Overclock (Native NVML Driver API - Zero Afterburner!) ---
@@ -7364,8 +7491,8 @@ $script:WpfXaml = @"
         <Style x:Key="TileBtn" TargetType="Button" BasedOn="{StaticResource ActionBtn}">
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
-            <Setter Property="Padding" Value="12,6"/>
-            <Setter Property="Height" Value="49"/>
+            <Setter Property="Padding" Value="11,4"/>
+            <Setter Property="Height" Value="42"/>
         </Style>
         <Style x:Key="NavTabBtn" TargetType="Button" BasedOn="{StaticResource ActionBtn}">
             <Setter Property="Background" Value="Transparent"/>
@@ -7766,7 +7893,7 @@ $script:WpfXaml = @"
                                 <TextBlock x:Name="LblMatchHdr" Grid.Row="0" Text="MATCH-DAY UTILITIES" FontSize="9.5" FontWeight="Bold" Foreground="#71717A" Margin="0,0,0,8"/>
 
                                 <StackPanel Grid.Row="1" VerticalAlignment="Top">
-                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Background="#171632" BorderBrush="#4F46E5" Margin="0,0,0,7"
+                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Background="#171632" BorderBrush="#4F46E5" Margin="0,0,0,5"
                                             ToolTip="Cleanly restarts Steam without Core 0 so games inherit clean non-Core-0 affinity">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -7774,16 +7901,16 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtSteamTitle" Text="Launch Steam (No Core 0)" FontSize="12" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtSteamSub" Text="Frees Core 0 for OS/DPC &amp; Anti-Cheat" FontSize="10" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtSteamTitle" Text="Launch Steam (No Core 0)" FontSize="11.5" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtSteamSub" Text="Frees Core 0 for OS/DPC &amp; Anti-Cheat" FontSize="9.8" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipSteam" Grid.Column="1" Background="#1E1B4B" BorderBrush="#6366F1" BorderThickness="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtSteamChip" Text="RUN" FontFamily="Consolas" FontSize="9.2" FontWeight="Bold" Foreground="#C7D2FE"/>
+                                            <Border x:Name="ChipSteam" Grid.Column="1" Background="#1E1B4B" BorderBrush="#6366F1" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtSteamChip" Text="RUN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#C7D2FE"/>
                                             </Border>
                                         </Grid>
                                     </Button>
 
-                                    <Button x:Name="BtnMatchMode" Style="{StaticResource TileBtn}" Margin="0,0,0,7"
+                                    <Button x:Name="BtnMatchMode" Style="{StaticResource TileBtn}" Margin="0,0,0,5"
                                             ToolTip="Closes heavy browsers &amp; sensor-polling tools and trims idle RAM while protecting games &amp; anti-cheats">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -7791,16 +7918,16 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtMatchTitle" Text="FPS Match Mode" FontSize="12" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtMatchSub" Text="Closes browsers &amp; sensors, frees idle RAM" FontSize="10" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtMatchTitle" Text="FPS Match Mode" FontSize="11.5" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtMatchSub" Text="Closes browsers &amp; sensors, frees idle RAM" FontSize="9.8" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipMatch" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtMatchChip" Text="RUN" FontFamily="Consolas" FontSize="9.2" FontWeight="Bold" Foreground="#A1A1AA"/>
+                                            <Border x:Name="ChipMatch" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtMatchChip" Text="RUN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#A1A1AA"/>
                                             </Border>
                                         </Grid>
                                     </Button>
 
-                                    <Button x:Name="BtnCleanCaches" Style="{StaticResource TileBtn}" Margin="0,0,0,7"
+                                    <Button x:Name="BtnCleanCaches" Style="{StaticResource TileBtn}" Margin="0,0,0,5"
                                             ToolTip="Safely clears DirectX, NVIDIA, AMD, Intel &amp; Steam game shader caches without touching game configs">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -7808,11 +7935,28 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtCacheTitle" Text="Clean All Shader Caches" FontSize="12" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtCacheSub" Text="Purges DirectX, NVIDIA/AMD/Intel &amp; Game Caches" FontSize="10" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtCacheTitle" Text="Clean All Shader Caches" FontSize="11.5" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtCacheSub" Text="Purges DirectX, NVIDIA/AMD/Intel &amp; Game Caches" FontSize="9.8" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipCache" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtCacheChip" Text="RUN" FontFamily="Consolas" FontSize="9.2" FontWeight="Bold" Foreground="#A1A1AA"/>
+                                            <Border x:Name="ChipCache" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtCacheChip" Text="RUN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#A1A1AA"/>
+                                            </Border>
+                                        </Grid>
+                                    </Button>
+
+                                    <Button x:Name="BtnRevertGameVideo" Style="{StaticResource TileBtn}" BorderBrush="#52401E" Margin="0,0,0,5"
+                                            ToolTip="Restores ONLY your original CS2 / FPS video, launch options, per-game GPU/DPI &amp; DRS settings while keeping all Windows 11, Network &amp; GPU OC optimizations intact">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <TextBlock x:Name="TxtRevVidTitle" Text="Restore CS2 / FPS Video Config" FontSize="11.5" FontWeight="SemiBold" Foreground="#FDE68A" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtRevVidSub" Text="Reverts game video &amp; launch only (keeps Win11/Net)" FontSize="9.8" Foreground="#A1A1AA" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                            </StackPanel>
+                                            <Border x:Name="ChipRevVid" Grid.Column="1" Background="#271E0B" BorderBrush="#785A28" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtRevVidChip" Text="UNDO" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#FBBF24"/>
                                             </Border>
                                         </Grid>
                                     </Button>
@@ -7825,11 +7969,11 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtNetTileTitle" Text="Network &amp; Bufferbloat Lab" FontSize="12" FontWeight="SemiBold" Foreground="#E0F2FE" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtNetTileSub" Text="Live sparklines, box-plots &amp; CS2/Valorant/FACEIT map" FontSize="10" Foreground="#7DD3FC" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtNetTileTitle" Text="Network &amp; Bufferbloat Lab" FontSize="11.5" FontWeight="SemiBold" Foreground="#E0F2FE" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtNetTileSub" Text="Live sparklines, box-plots &amp; CS2/Valorant/FACEIT map" FontSize="9.8" Foreground="#7DD3FC" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipNetTile" Grid.Column="1" Background="#0C4A6E" BorderBrush="#38BDF8" BorderThickness="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtNetTileChip" Text="OPEN" FontFamily="Consolas" FontSize="9.2" FontWeight="Bold" Foreground="#BAE6FD"/>
+                                            <Border x:Name="ChipNetTile" Grid.Column="1" Background="#0C4A6E" BorderBrush="#38BDF8" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtNetTileChip" Text="OPEN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#BAE6FD"/>
                                             </Border>
                                         </Grid>
                                     </Button>
@@ -8696,6 +8840,7 @@ function Start-WindowsHeroGui {
         'BtnSteamAffinity','TxtSteamTitle','TxtSteamSub','ChipSteam','TxtSteamChip',
         'BtnMatchMode','TxtMatchTitle','TxtMatchSub','ChipMatch','TxtMatchChip',
         'BtnCleanCaches','TxtCacheTitle','TxtCacheSub','ChipCache','TxtCacheChip',
+        'BtnRevertGameVideo','TxtRevVidTitle','TxtRevVidSub','ChipRevVid','TxtRevVidChip',
         'BtnJumpNetLab','TxtNetTileTitle','TxtNetTileSub','ChipNetTile','TxtNetTileChip',
         'TxtHygieneSvc','TxtHygieneTask','TxtHygieneHib','TxtHygienePrn',
         # Tab 2 Controls (Network & Bufferbloat Lab)
@@ -8873,7 +9018,7 @@ function Start-WindowsHeroGui {
         'Get-FpsDrainSoftwareAudit','Get-SteamShortcutPaths','Get-Cs2ShortcutPaths','Get-Cs2VideoAdvisory','Get-SystemAuditSnapshot',
         'Test-LoopbackTcp','Wait-NicUp','Get-PowerCfgAcIndex','Resolve-NicEnumValue','Invoke-OptimizeCs2VideoConfig','Invoke-ConfigureSteamNoCore0Default','Invoke-ApplyNvidiaDrsCs2Profile','Initialize-PowerOverlayApi','Set-Win11PowerOverlay','Get-Win11PowerOverlay','Invoke-MigrateLegacyBaselines','Save-BaselineOnce',
         'Clear-AfterburnerAutoStart','Invoke-ApplyNvmlGpuOc',
-        'Invoke-FullCs2OptimizeAction','Invoke-FactoryRevertAction',
+        'Invoke-FullCs2OptimizeAction','Invoke-FactoryRevertAction','Invoke-RevertGameVideoConfigsAction',
         'Invoke-SmartGpuOverclockAction','Invoke-RevertGpuOverclockAction',
         'Invoke-SmartNvidiaOverclockAction','Invoke-RevertNvidiaOverclockAction',
         'Invoke-LaunchSteamNoCore0Action','Invoke-MatchModeAction','Invoke-CleanCachesAction',
@@ -9065,6 +9210,22 @@ function Start-WindowsHeroGui {
             $ctl.TxtCacheSub.Text = if ($isEs) { 'Limpia DirectX, NVIDIA/AMD/Intel y Juegos' } else { 'Purges DirectX, NVIDIA/AMD/Intel & Game Caches' }
             $ctl.TxtCacheSub.Foreground = $brushConv.ConvertFrom('#71717A')
             & $setChipStyle $ctl.ChipCache $ctl.TxtCacheChip 'RUN' '#14141A' '#3F3F46' '#A1A1AA'
+        }
+
+        if ($doneActions['RevertGameVideo']) {
+            & $setBtnStyle $ctl.BtnRevertGameVideo '#064E3B' '#34D399' '#A7F3D0'
+            $ctl.TxtRevVidTitle.Text = if ($isEs) { & $u 'V\u00EDdeo CS2 / FPS Restaurado' } else { 'CS2 / FPS Video Restored' }
+            $ctl.TxtRevVidTitle.Foreground = $brushConv.ConvertFrom('#ECFDF5')
+            $ctl.TxtRevVidSub.Text = if ($isEs) { 'Win11, Red y GPU OC intactos' } else { 'Win11, Network & GPU OC kept intact' }
+            $ctl.TxtRevVidSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
+            & $setChipStyle $ctl.ChipRevVid $ctl.TxtRevVidChip 'OK' '#059669' '#34D399' '#FFFFFF'
+        } else {
+            & $setBtnStyle $ctl.BtnRevertGameVideo '#18181B' '#52401E' '#FDE68A'
+            $ctl.TxtRevVidTitle.Text = if ($isEs) { & $u 'Restaurar V\u00EDdeo CS2 / FPS' } else { 'Restore CS2 / FPS Video Config' }
+            $ctl.TxtRevVidTitle.Foreground = $brushConv.ConvertFrom('#FDE68A')
+            $ctl.TxtRevVidSub.Text = if ($isEs) { & $u 'Revierte solo v\u00EDdeo/lanzamiento (mantiene Win11/Red)' } else { 'Reverts game video & launch only (keeps Win11/Net)' }
+            $ctl.TxtRevVidSub.Foreground = $brushConv.ConvertFrom('#A1A1AA')
+            & $setChipStyle $ctl.ChipRevVid $ctl.TxtRevVidChip 'UNDO' '#271E0B' '#785A28' '#FBBF24'
         }
 
         & $setBtnStyle $ctl.BtnJumpNetLab '#082436' '#0284C7' '#E0F2FE'
@@ -10217,6 +10378,24 @@ function Start-WindowsHeroGui {
         } @($state)
     })
 
+    $ctl.BtnRevertGameVideo.Add_Click({
+        $ans = [Windows.MessageBox]::Show(
+            'Restore ONLY your original CS2 / FPS video configs (cs2_video.txt, Steam launch options, per-game GPU/DPI prefs & NVIDIA DRS)? All Windows 11, Network, Services & GPU Auto-OC optimizations will stay active.',
+            'WindowsHero - Restore Game Video Configs Only',
+            [Windows.MessageBoxButton]::YesNo,
+            [Windows.MessageBoxImage]::Question
+        )
+        if ($ans -ne [Windows.MessageBoxResult]::Yes) { return }
+        $state.LastActionTag = 'RevertGameVideo'
+        & $runInBackground 'Restoring original CS2 / FPS video & launch configs only...' {
+            param($st)
+            $res = Invoke-RevertGameVideoConfigsAction -LogQueue $st.LogQueue
+            $st.Snapshot = Get-SystemAuditSnapshot
+            $st.SnapDirty = $true
+            $st.StatusMsg = $res
+        } @($state)
+    })
+
     # --- Wire Tab 2 Buttons ---
     $ctl.BtnNetRunTest.Add_Click({
         if ($netState.Running -and $netState.Mode -eq 'FULL') {
@@ -10307,8 +10486,9 @@ function Start-WindowsHeroGui {
                 $state.LastActionTag = ''
                 if ($tagDone -and ($state.StatusMsg -notmatch '^\[(ERROR|ADMIN REQUIRED)\]')) {
                     $doneActions[$tagDone] = $true
-                    if ($tagDone -eq 'OptimizeAll') { $doneActions['RevertAll'] = $false; $doneActions['RevertOc'] = $false; $doneActions['NetOpt'] = $true }
-                    if ($tagDone -eq 'RevertAll')   { $doneActions['OptimizeAll'] = $false; $doneActions['SmartOc'] = $false; $doneActions['RevertOc'] = $false; $doneActions['NetOpt'] = $false }
+                    if ($tagDone -eq 'OptimizeAll')     { $doneActions['RevertAll'] = $false; $doneActions['RevertOc'] = $false; $doneActions['RevertGameVideo'] = $false; $doneActions['NetOpt'] = $true }
+                    if ($tagDone -eq 'RevertGameVideo') { $doneActions['OptimizeAll'] = $false }
+                    if ($tagDone -eq 'RevertAll')       { $doneActions['OptimizeAll'] = $false; $doneActions['SmartOc'] = $false; $doneActions['RevertOc'] = $false; $doneActions['RevertGameVideo'] = $false; $doneActions['NetOpt'] = $false }
                     if ($tagDone -eq 'SmartOc')     { $doneActions['RevertOc'] = $false; $doneActions['RevertAll'] = $false }
                     if ($tagDone -eq 'RevertOc')    { $doneActions['SmartOc'] = $false }
                     & $syncButtonStates
@@ -10325,7 +10505,7 @@ function Start-WindowsHeroGui {
         }
 
         $canClick = (-not $state.Busy)
-        foreach ($btnName in @('BtnOptimizeAll','BtnCustomize','BtnRescan','BtnRevertAll','BtnSteamAffinity','BtnMatchMode','BtnCleanCaches','BtnNetOptimize','BtnBiosRefresh')) {
+        foreach ($btnName in @('BtnOptimizeAll','BtnCustomize','BtnRescan','BtnRevertAll','BtnSteamAffinity','BtnMatchMode','BtnCleanCaches','BtnRevertGameVideo','BtnNetOptimize','BtnBiosRefresh')) {
             $ctl[$btnName].IsEnabled = $canClick
         }
         if ($state.Snapshot) {
