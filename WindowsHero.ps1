@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    WindowsHero v1.0.0 - All-in-One Windows 11 Gaming Optimizer, Network & Bufferbloat Lab, BIOS/RAM Inspector & Native Multi-GPU Auto-OC
+    WindowsHero v1.1.0 - All-in-One Windows 11 Gaming Optimizer, One-Way UDP Network Lab, BIOS/RAM Inspector & Native Multi-GPU Auto-OC
     Run directly from PowerShell (Administrator recommended):
         irm https://raw.githubusercontent.com/WinOptimusPrime/WindowsHero/main/WindowsHero.ps1 | iex
 
@@ -35,11 +35,13 @@ param(
     [switch]$ApplyGpuOC,
     [switch]$Revert,
     [switch]$TestGuiLoad,
-    [switch]$TestNetEngine
+    [switch]$TestNetEngine,
+    [switch]$LightTheme,
+    [switch]$DarkTheme
 )
 
 $ErrorActionPreference = 'Continue'
-$script:Version    = '1.0.0'
+$script:Version    = '1.1.0'
 $script:DataDir    = Join-Path $env:USERPROFILE 'WindowsHero'
 $script:BackupPath = Join-Path $script:DataDir 'baseline_backup.json'
 $script:DrsBakDir  = Join-Path $script:DataDir 'nvidia_drs_backup'
@@ -5691,9 +5693,11 @@ function Initialize-NetSpeedEngine {
     if ('WindowsHeroSpeedEngine' -as [type]) { return $true }
     $csCode = @'
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -5847,6 +5851,144 @@ public sealed class WindowsHeroSpeedEngine : IDisposable
 
     public void Dispose() { Stop(); }
 }
+
+public sealed class WindowsHeroUdpSample
+{
+    public bool Success;
+    public double RttMs;
+    public double UpRawMs;
+    public double DnRawMs;
+    public double ServerProcMs;
+}
+
+public sealed class WindowsHeroOneWayStats
+{
+    public int Count;
+    public double SpreadP95;
+    public double AvgJit;
+    public double P95Jit;
+    public double RfcJit;
+    public double MaxAboveMin;
+}
+
+public sealed class WindowsHeroUdpProbe : IDisposable
+{
+    private Socket _sock;
+    private readonly byte[] _req = new byte[48];
+    private readonly byte[] _resp = new byte[64];
+    private readonly long _qpcOrigin;
+    private readonly double _qpcFreq;
+    private ushort _seq;
+
+    public string TargetIp { get; private set; }
+
+    public WindowsHeroUdpProbe(string ipStr, int timeoutMs = 900, int preferredSrcPort = 27017)
+    {
+        TargetIp = ipStr;
+        _qpcOrigin = Stopwatch.GetTimestamp();
+        _qpcFreq = Stopwatch.Frequency;
+        _sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        _sock.ReceiveTimeout = timeoutMs;
+        try { _sock.DontFragment = true; } catch { }
+        if (preferredSrcPort > 0)
+        {
+            try { _sock.Bind(new IPEndPoint(IPAddress.Any, preferredSrcPort)); }
+            catch { _sock.Bind(new IPEndPoint(IPAddress.Any, 0)); }
+        }
+        _sock.Connect(new IPEndPoint(IPAddress.Parse(ipStr), 123));
+    }
+
+    private static double ParseNtpMs(byte[] b, int off)
+    {
+        uint sec = ((uint)b[off] << 24) | ((uint)b[off + 1] << 16) | ((uint)b[off + 2] << 8) | b[off + 3];
+        uint frc = ((uint)b[off + 4] << 24) | ((uint)b[off + 5] << 16) | ((uint)b[off + 6] << 8) | b[off + 7];
+        return (((long)sec - 3970000000L) + frc / 4294967296.0) * 1000.0;
+    }
+
+    public WindowsHeroUdpSample ProbeOnce()
+    {
+        var res = new WindowsHeroUdpSample();
+        if (_sock == null) return res;
+        ushort id = ++_seq;
+        Array.Clear(_req, 0, 48);
+        _req[0] = 0x23;
+        _req[40] = 0x57; _req[41] = 0x48; // 'W','H'
+        _req[42] = (byte)(id >> 8);
+        _req[43] = (byte)(id & 0xFF);
+        try
+        {
+            long q1 = Stopwatch.GetTimestamp();
+            _sock.Send(_req);
+            int n = _sock.Receive(_resp);
+            long q4 = Stopwatch.GetTimestamp();
+            if (n >= 48 && _resp[24] == 0x57 && _resp[25] == 0x48 && _resp[26] == _req[42] && _resp[27] == _req[43])
+            {
+                double t1 = (q1 - _qpcOrigin) * 1000.0 / _qpcFreq;
+                double t4 = (q4 - _qpcOrigin) * 1000.0 / _qpcFreq;
+                double t2 = ParseNtpMs(_resp, 32);
+                double t3 = ParseNtpMs(_resp, 40);
+                double sp = t3 - t2;
+                if (sp >= -0.5 && sp < 15.0)
+                {
+                    double rtt = (t4 - t1) - sp;
+                    if (rtt >= 0.05 && rtt < 2000.0)
+                    {
+                        res.Success = true;
+                        res.RttMs = rtt;
+                        res.UpRawMs = t2 - t1;
+                        res.DnRawMs = t4 - t3;
+                        res.ServerProcMs = sp;
+                    }
+                }
+            }
+        }
+        catch { }
+        return res;
+    }
+
+    public static WindowsHeroOneWayStats ComputeOneWay(double[] rawVals)
+    {
+        var st = new WindowsHeroOneWayStats();
+        if (rawVals == null || rawVals.Length < 2) return st;
+        int n = rawVals.Length;
+        st.Count = n;
+        double mx = (n - 1) / 2.0, my = 0;
+        for (int i = 0; i < n; i++) my += rawVals[i];
+        my /= n;
+        double num = 0, den = 0;
+        for (int i = 0; i < n; i++) { double dx = i - mx; num += dx * (rawVals[i] - my); den += dx * dx; }
+        double slope = den > 0 ? num / den : 0;
+        double[] w = new double[n];
+        double minV = double.MaxValue;
+        for (int i = 0; i < n; i++) { w[i] = rawVals[i] - slope * i; if (w[i] < minV) minV = w[i]; }
+        for (int i = 0; i < n; i++) w[i] -= minV;
+        double[] s = new double[n];
+        Array.Copy(w, s, n);
+        Array.Sort(s);
+        st.SpreadP95 = s[Math.Min(n - 1, (int)(n * 0.95))];
+        st.MaxAboveMin = s[n - 1];
+        double[] diffs = new double[n - 1];
+        double sum = 0, rfc = 0;
+        for (int i = 1; i < n; i++)
+        {
+            double d = Math.Abs(w[i] - w[i - 1]);
+            diffs[i - 1] = d;
+            sum += d;
+            rfc += (d - rfc) / 16.0;
+        }
+        Array.Sort(diffs);
+        st.AvgJit = sum / diffs.Length;
+        st.P95Jit = diffs[Math.Min(diffs.Length - 1, (int)(diffs.Length * 0.95))];
+        st.RfcJit = rfc;
+        return st;
+    }
+
+    public void Dispose()
+    {
+        try { if (_sock != null) _sock.Close(); } catch { }
+        _sock = null;
+    }
+}
 '@
     try {
         Add-Type -TypeDefinition $csCode -ReferencedAssemblies @('System.Net.Http') -ErrorAction Stop
@@ -5988,8 +6130,11 @@ function Get-NetQualityAndGrade(
 }
 
 function Get-NetRelayCatalog([double]$EdgeLat = 50.11, [double]$EdgeLon = 8.68, [string]$EdgeCode = 'EDGE') {
-    # Verified multi-game global relays: Valve CS2 SDR (ICMP), Riot Valorant AWS regional PoPs (TCP443), FACEIT (ICMP) & Edge DNS
+    # Primary One-Way UDP/123 endpoints + verified multi-game global relays: Valve CS2 SDR, Riot Valorant AWS (TCP443), FACEIT & Edge DNS
     return @(
+        # Primary One-Way UDP/123 Endpoints (true separate Upload & Download jitter + zero ICMP rate-limit false loss)
+        @{ Name = 'Cloudflare One-Way UDP'; Tag = 'UDP';    Code = "UDP-$EdgeCode"; Host = '162.159.200.1';              Probe = 'UDP123'; Lat = $EdgeLat; Lon = $EdgeLon; Region = 'ANY' }
+        @{ Name = 'Google One-Way UDP';     Tag = 'UDP';    Code = 'UDP-G';         Host = '216.239.35.12';              Probe = 'UDP123'; Lat = $EdgeLat; Lon = $EdgeLon; Region = 'ANY' }
         # Valve CS2 SDR (Europe, NA, South America, Asia-Pacific)
         @{ Name = 'Valve CS2 Amsterdam';  Tag = 'VALVE';    Code = 'AMS';   Host = '155.133.248.36';                     Probe = 'ICMP';   Lat = 52.37;  Lon = 4.90;    Region = 'EU' }
         @{ Name = 'Valve CS2 Frankfurt';  Tag = 'VALVE';    Code = 'FRA';   Host = '155.133.226.68';                     Probe = 'ICMP';   Lat = 50.11;  Lon = 8.68;    Region = 'EU' }
@@ -6114,11 +6259,18 @@ function New-NetLabState {
         DetectedMultiGigIsp= $false
         UserLat            = 50.11
         UserLon            = 8.68
-        TargetIp           = '1.1.1.1'
-        TargetHost         = '1.1.1.1'
-        TargetProbe        = 'ICMP'
-        TargetTag          = 'DNS'
-        TargetName         = 'Edge Anycast (1.1.1.1)'
+        TargetIp           = '162.159.200.1'
+        TargetHost         = '162.159.200.1'
+        TargetProbe        = 'UDP123'
+        TargetTag          = 'UDP'
+        TargetName         = 'Cloudflare One-Way UDP (162.159.200.1)'
+        UdpTargetIp        = '162.159.200.1'
+        UdpActive          = $false
+        UpOneWayJitMs      = $null
+        DnOneWayJitMs      = $null
+        UpOneWaySpreadMs   = $null
+        DnOneWaySpreadMs   = $null
+        RelayIcmpDrops     = 0
         TargetLat          = 50.11
         TargetLon          = 8.68
         TargetCode         = 'EDGE'
@@ -6207,7 +6359,8 @@ function Reset-NetLabState([hashtable]$State) {
     $State.UnloadedJitMs = $null; $State.DlJitMs = $null; $State.UlJitMs = $null
     $State.AvgJit = $null; $State.RfcJit = $null; $State.RangeText = 'Unloaded Min/Med/P95: --'
     $State.DistU = $null; $State.DistDl = $null; $State.DistUl = $null; $State.DistDirty = $true
-    $State.Sent = 0; $State.Lost = 0; $State.UnloadedSent = 0; $State.UnloadedLost = 0; $State.LoadedSent = 0; $State.LoadedLost = 0
+    $State.Sent = 0; $State.Lost = 0; $State.UnloadedSent = 0; $State.UnloadedLost = 0; $State.LoadedSent = 0; $State.LoadedLost = 0; $State.RelayIcmpDrops = 0
+    $State.UpOneWayJitMs = $null; $State.DnOneWayJitMs = $null; $State.UpOneWaySpreadMs = $null; $State.DnOneWaySpreadMs = $null
     $State.LossPct = 0.0; $State.ReceivedPct = 100.0
     $State.Grade = '--'; $State.GradeColor = '#71717A'
     $State.AimGame = '--'; $State.AimGamePips = 0; $State.AimStream = '--'; $State.AimStreamPips = 0; $State.AimRtc = '--'; $State.AimRtcPips = 0
@@ -6343,9 +6496,10 @@ function Get-NetLabServerDiscoveryScript {
             }
         } catch {}
 
-        # 4. Parallel Global Relay Discovery (Valve CS2, Riot Valorant, FACEIT & Edge DNS)
+        # 4. Parallel Global Relay Discovery (One-Way UDP/123 + Valve CS2, Riot Valorant, FACEIT & Edge DNS)
+        $null = Initialize-NetSpeedEngine
         $candidates = Get-NetRelayCatalog -EdgeLat $edgeLat -EdgeLon $edgeLon -EdgeCode $edgeCode
-        $S.Footer = "Probing $($candidates.Count) Valve CS2, Riot Valorant & FACEIT relays across EU, NA, SA & Asia..."
+        $S.Footer = "Probing One-Way UDP/123 + $($candidates.Count) Valve CS2, Riot Valorant & FACEIT relays..."
 
         $pool = [RunspaceFactory]::CreateRunspacePool(1, 24)
         $pool.Open()
@@ -6355,7 +6509,18 @@ function Get-NetLabServerDiscoveryScript {
             $vals = New-Object System.Collections.Generic.List[double]
             $resolvedIp = [string]$C.Host
 
-            if ($C.Probe -eq 'TCP443') {
+            if ($C.Probe -eq 'UDP123') {
+                $pr = $null
+                try {
+                    $pr = New-Object WindowsHeroUdpProbe($resolvedIp, 500, 0)
+                    for ($i = 0; $i -lt 4; $i++) {
+                        $s = $pr.ProbeOnce()
+                        if ($s.Success -and $i -gt 0) { $vals.Add($s.RttMs) }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {}
+                finally { if ($pr) { $pr.Dispose() } }
+            } elseif ($C.Probe -eq 'TCP443') {
                 try {
                     $ipObj = [System.Net.Dns]::GetHostAddresses($C.Host) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
                     if (-not $ipObj) { return $null }
@@ -6423,12 +6588,19 @@ function Get-NetLabServerDiscoveryScript {
         }
         $pool.Close(); $pool.Dispose()
 
-        $ranked = @($ranked | Sort-Object @{ Expression = { if ($_.IP -eq '8.8.8.8') { $_.PingMs + 0.8 } else { $_.PingMs } } })
+        $ranked = @($ranked | Sort-Object @{ Expression = { if ($_.Tag -eq 'UDP') { $_.PingMs - 100.0 } elseif ($_.IP -eq '8.8.8.8') { $_.PingMs + 0.8 } else { $_.PingMs } } })
         $S.ServersList = $ranked
         if ($ranked.Count -gt 0) {
-            $best = $ranked[0]
-            $bestValve = $ranked | Where-Object { $_.Tag -eq 'VALVE' } | Select-Object -First 1
-            if ($bestValve -and ($bestValve.PingMs -le ($best.PingMs + 4.5))) { $best = $bestValve }
+            # Default primary target = fastest One-Way UDP/123 endpoint (true separate Upload & Download jitter + zero ICMP rate-limit false loss)
+            $bestUdp = $ranked | Where-Object { $_.Tag -eq 'UDP' } | Select-Object -First 1
+            if ($bestUdp) {
+                $S.UdpTargetIp = $bestUdp.IP
+                $best = $bestUdp
+            } else {
+                $best = $ranked[0]
+                $bestValve = $ranked | Where-Object { $_.Tag -eq 'VALVE' } | Select-Object -First 1
+                if ($bestValve -and ($bestValve.PingMs -le ($best.PingMs + 4.5))) { $best = $bestValve }
+            }
             $S.TargetIp     = $best.IP
             $S.TargetHost   = $best.Host
             $S.TargetProbe  = $best.Probe
@@ -6464,6 +6636,7 @@ function Get-NetLabFullTestScript {
         $buf    = New-Object byte[] 32
         $opts   = New-Object System.Net.NetworkInformation.PingOptions(64, $true)
         $engine = New-Object WindowsHeroSpeedEngine
+        $udpProbe = $null
 
         try {
             do {
@@ -6476,7 +6649,8 @@ function Get-NetLabFullTestScript {
                 $S.Step1Text = 'Running...'; $S.Step2Text = 'Waiting...'; $S.Step3Text = 'Waiting...'
                 $S.UnloadedLatMs = $null; $S.DlLatMs = $null; $S.UlLatMs = $null
                 $S.UnloadedJitMs = $null; $S.DlJitMs = $null; $S.UlJitMs = $null
-                $S.Sent = 0; $S.Lost = 0; $S.UnloadedSent = 0; $S.UnloadedLost = 0; $S.LoadedSent = 0; $S.LoadedLost = 0
+                $S.UpOneWayJitMs = $null; $S.DnOneWayJitMs = $null; $S.UpOneWaySpreadMs = $null; $S.DnOneWaySpreadMs = $null
+                $S.Sent = 0; $S.Lost = 0; $S.UnloadedSent = 0; $S.UnloadedLost = 0; $S.LoadedSent = 0; $S.LoadedLost = 0; $S.RelayIcmpDrops = 0
                 $S.LossPct = 0.0; $S.ReceivedPct = 100.0
                 $S.PhaseStage = 1; $S.PhaseProgressPct = 2.0
 
@@ -6488,31 +6662,47 @@ function Get-NetLabFullTestScript {
                 }
 
                 $target = [string]$S.TargetIp
-                $probeMode = if ($S.TargetProbe) { [string]$S.TargetProbe } else { 'ICMP' }
-                # Resolve hostname once if user typed a custom domain
-                if ($target -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+                $probeMode = if ($S.TargetProbe) { [string]$S.TargetProbe } else { 'UDP123' }
+                $isDirectUdp = ($probeMode -eq 'UDP123' -or $target -in @('162.159.200.1','216.239.35.12'))
+                if (-not $isDirectUdp -and $target -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
                     try {
                         $ipObj = [System.Net.Dns]::GetHostAddresses($target) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
                         if ($ipObj) { $target = $ipObj.IPAddressToString }
                     } catch {}
                 }
-                # Warmup probe + automatic TCP443 fallback if custom host drops ICMP
-                $warmOk = $false
-                for ($wi = 0; $wi -lt 2; $wi++) {
-                    $wr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 450 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
-                    if ($wr.Ok) { $warmOk = $true }
+
+                # Initialize primary One-Way UDP/123 probe (900ms timeout, 3 warmups skipped for loss)
+                $udpIp = if ($isDirectUdp) { $target } elseif ($S.UdpTargetIp) { [string]$S.UdpTargetIp } else { '162.159.200.1' }
+                if ($udpProbe) { $udpProbe.Dispose(); $udpProbe = $null }
+                $udpWorks = $false
+                foreach ($tryIp in @($udpIp, '162.159.200.1', '216.239.35.12') | Select-Object -Unique) {
+                    try {
+                        $cand = New-Object WindowsHeroUdpProbe($tryIp, 900, 27017)
+                        $w1 = $cand.ProbeOnce(); $w2 = $cand.ProbeOnce(); $w3 = $cand.ProbeOnce()
+                        if ($w1.Success -or $w2.Success -or $w3.Success) { $udpProbe = $cand; $udpWorks = $true; $S.UdpTargetIp = $tryIp; break }
+                        $cand.Dispose()
+                    } catch {}
                 }
-                if (-not $warmOk -and $probeMode -eq 'ICMP') {
-                    $tFallback = Test-NetTargetProbe -TargetIp $target -ProbeMode 'TCP443' -TimeoutMs 550 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
-                    if ($tFallback.Ok) { $probeMode = 'TCP443' }
+                $S.UdpActive = $udpWorks
+                if (-not $isDirectUdp) {
+                    $warmOk = $false
+                    for ($wi = 0; $wi -lt 2; $wi++) {
+                        $wr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 550 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
+                        if ($wr.Ok) { $warmOk = $true }
+                    }
+                    if (-not $warmOk -and $probeMode -eq 'ICMP') {
+                        $tFallback = Test-NetTargetProbe -TargetIp $target -ProbeMode 'TCP443' -TimeoutMs 550 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
+                        if ($tFallback.Ok) { $probeMode = 'TCP443' }
+                    }
                 }
 
                 $gw = $S.Gateway; $ispHop = $S.IspHop
+                $upA = [char]0x2191; $dnA = [char]0x2193
 
                 $pushSample = {
-                    param([double]$Ms, [int]$PhaseNum, [ref]$Prev, [ref]$Rfc, [System.Collections.Generic.List[double]]$PhaseList, [bool]$RecordInPhase)
+                    param([double]$Ms, [int]$PhaseNum, [ref]$Prev, [ref]$Rfc, [System.Collections.Generic.List[double]]$PhaseList, [bool]$RecordInPhase, [double]$InstJitOverride = -1.0)
                     if ($RecordInPhase -and $null -ne $PhaseList) { $PhaseList.Add($Ms) }
-                    $jit = if ($Prev.Value -ge 0) { [Math]::Abs($Ms - $Prev.Value) } else { 0.0 }
+                    $jit = if ($InstJitOverride -ge 0) { $InstJitOverride } elseif ($Prev.Value -ge 0) { [Math]::Abs($Ms - $Prev.Value) } else { 0.0 }
                     if ($Prev.Value -ge 0) { $Rfc.Value = $Rfc.Value + ($jit - $Rfc.Value) / 16.0 }
                     $Prev.Value = $Ms; $S.LivePing = $Ms; $S.TargetPingMs = [Math]::Round($Ms, 1); $S.RfcJit = $Rfc.Value
                     [void]$S.PingHistory.Add($Ms); [void]$S.JitterHistory.Add($jit); [void]$S.PhaseHistory.Add($PhaseNum)
@@ -6537,47 +6727,109 @@ function Get-NetLabFullTestScript {
                     }
                 }
 
-                # PHASE 1: UNLOADED (4.5s -> progress 0..24%)
-                $S.ActiveStep = 1; $S.PhaseStage = 1; $S.Phase = "${runTag}1/3 UNLOADED BASELINE"
-                $S.Footer = "${runTag}Step 1/3: Measuring clean unloaded ping, jitter & packet delivery to $($S.TargetName)..."
-                $uList = New-Object System.Collections.Generic.List[double]
-                $uGw   = New-Object System.Collections.Generic.List[double]
-                $uIsp  = New-Object System.Collections.Generic.List[double]
-                $prevMs = -1.0; $rfcVal = 0.0; $uDur = 4.5
+                # ZERO FALSE-POSITIVE PACKET LOSS:
+                # True loss (LossOk) is ALWAYS measured from pure One-Way UDP/123 when reachable,
+                # so Valve Germany / FACEIT ICMP rate-limiting NEVER causes false packet loss!
+                $probeOneTick = {
+                    param([bool]$Record, [System.Collections.Generic.List[double]]$UpList, [System.Collections.Generic.List[double]]$DnList, [ref]$PrevUp, [ref]$PrevDn)
+                    $ok = $false; $lossOk = $false; $ms = 0.0; $instJit = -1.0
+                    if ($isDirectUdp -and $udpWorks) {
+                        $us = $udpProbe.ProbeOnce()
+                        if ($us.Success) {
+                            $ok = $true; $lossOk = $true; $ms = $us.RttMs
+                            if ($Record -and $null -ne $UpList) { $UpList.Add($us.UpRawMs); $DnList.Add($us.DnRawMs) }
+                            if ($PrevUp.Value -ne [double]::NaN) { $instJit = [Math]::Max([Math]::Abs($us.UpRawMs - $PrevUp.Value), [Math]::Abs($us.DnRawMs - $PrevDn.Value)) }
+                            $PrevUp.Value = $us.UpRawMs; $PrevDn.Value = $us.DnRawMs
+                        }
+                    } else {
+                        $pr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 1000 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
+                        if ($pr.Ok) { $ok = $true; $ms = $pr.Ms }
+                        if ($udpWorks) {
+                            $us = $udpProbe.ProbeOnce()
+                            if ($us.Success) {
+                                $lossOk = $true
+                                if (-not $ok) { $S.RelayIcmpDrops++ }
+                                if ($Record -and $null -ne $UpList) { $UpList.Add($us.UpRawMs); $DnList.Add($us.DnRawMs) }
+                                if ($PrevUp.Value -ne [double]::NaN) { $instJit = [Math]::Max([Math]::Abs($us.UpRawMs - $PrevUp.Value), [Math]::Abs($us.DnRawMs - $PrevDn.Value)) }
+                                $PrevUp.Value = $us.UpRawMs; $PrevDn.Value = $us.DnRawMs
+                            }
+                        } else {
+                            if (-not $ok -and $probeMode -eq 'ICMP') {
+                                Start-Sleep -Milliseconds 35
+                                $pr2 = Test-NetTargetProbe -TargetIp $target -ProbeMode 'ICMP' -TimeoutMs 1000 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
+                                if ($pr2.Ok) { $ok = $true; $ms = $pr2.Ms }
+                            }
+                            $lossOk = $ok
+                        }
+                    }
+                    if ($Record -and $null -ne $UpList -and $UpList.Count -ge 3) {
+                        $uOw = [WindowsHeroUdpProbe]::ComputeOneWay($UpList.ToArray())
+                        $dOw = [WindowsHeroUdpProbe]::ComputeOneWay($DnList.ToArray())
+                        $S.UpOneWayJitMs = $uOw.AvgJit; $S.DnOneWayJitMs = $dOw.AvgJit
+                        $S.UpOneWaySpreadMs = $uOw.SpreadP95; $S.DnOneWaySpreadMs = $dOw.SpreadP95
+                    }
+                    return [PSCustomObject]@{ Ok = $ok; LossOk = $lossOk; Ms = $ms; InstJit = $instJit }
+                }
+
+                $uSleepMs = if ($isDirectUdp -and $udpWorks) { 95 } else { 250 }
+                $lSleepMs = if ($isDirectUdp -and $udpWorks) { 100 } else { 220 }
+
+                # PHASE 1: UNLOADED (4.5s -> progress 0..24%) - Pure One-Way UDP Upload & Download
+                $S.ActiveStep = 1; $S.PhaseStage = 1; $S.Phase = "${runTag}1/3 UNLOADED (ONE-WAY UDP)"
+                $S.Footer = "${runTag}Step 1/3: Measuring unloaded One-Way UDP Upload ($upA) & Download ($dnA) jitter to $($S.TargetName)..."
+                $uList  = New-Object System.Collections.Generic.List[double]
+                $uUpRaw = New-Object System.Collections.Generic.List[double]
+                $uDnRaw = New-Object System.Collections.Generic.List[double]
+                $uGw    = New-Object System.Collections.Generic.List[double]
+                $uIsp   = New-Object System.Collections.Generic.List[double]
+                $prevMs = -1.0; $rfcVal = 0.0; $prevUp = [double]::NaN; $prevDn = [double]::NaN; $uDur = 4.5
                 $uSw = [Diagnostics.Stopwatch]::StartNew(); $tk = 0
                 while ($uSw.Elapsed.TotalSeconds -lt $uDur -and -not $S.Cancel) {
                     $S.PhaseProgressPct = [Math]::Min(24.0, ($uSw.Elapsed.TotalSeconds / $uDur) * 24.0)
                     $S.Sent++; $S.UnloadedSent++
-                    $pr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 800 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
-                    if ($pr.Ok) { & $pushSample $pr.Ms 1 ([ref]$prevMs) ([ref]$rfcVal) $uList $true } else { $S.Lost++; $S.UnloadedLost++ }
+                    $pr = & $probeOneTick $true $uUpRaw $uDnRaw ([ref]$prevUp) ([ref]$prevDn)
+                    if ($pr.Ok) { & $pushSample $pr.Ms 1 ([ref]$prevMs) ([ref]$rfcVal) $uList $true $pr.InstJit }
+                    if (-not $pr.LossOk) { $S.Lost++; $S.UnloadedLost++ }
                     $S.LossPct = if ($S.UnloadedSent -gt 0) { ($S.UnloadedLost * 100.0) / $S.UnloadedSent } else { 0.0 }
                     $S.ReceivedPct = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $S.LossPct))
-                    if (($tk % 3 -eq 0) -and $gw) {
+                    if (($tk % 4 -eq 0) -and $gw) {
                         $r1 = Test-NetTargetProbe -TargetIp $gw -ProbeMode 'ICMP' -TimeoutMs 250 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
                         if ($r1.Ok) { $uGw.Add($r1.Ms); $S.Hop1Text = ("{0:F2} ms" -f $r1.Ms) }
-                    } elseif (($tk % 3 -eq 1) -and $ispHop) {
+                    } elseif (($tk % 4 -eq 2) -and $ispHop) {
                         $r2 = Test-NetTargetProbe -TargetIp $ispHop -ProbeMode 'ICMP' -TimeoutMs 250 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
                         if ($r2.Ok) { $uIsp.Add($r2.Ms); $S.Hop2Text = ("{0:F2} ms" -f $r2.Ms) }
                     }
-                    $tk++; Start-Sleep -Milliseconds 180
+                    $tk++; Start-Sleep -Milliseconds $uSleepMs
                 }
                 $uStats = Get-NetLatencyStats -Values $uList.ToArray()
                 $uGwStats = Get-NetLatencyStats -Values $uGw.ToArray()
                 $uIspStats = Get-NetLatencyStats -Values $uIsp.ToArray()
+                $uUpOw = if ($uUpRaw.Count -ge 3) { [WindowsHeroUdpProbe]::ComputeOneWay($uUpRaw.ToArray()) } else { $null }
+                $uDnOw = if ($uDnRaw.Count -ge 3) { [WindowsHeroUdpProbe]::ComputeOneWay($uDnRaw.ToArray()) } else { $null }
                 if ($uStats) {
                     $S.DistU = $uStats; $S.DistDirty = $true
-                    $S.UnloadedLatMs = $uStats.Med; $S.UnloadedJitMs = $uStats.AvgJit
-                    $S.Step1Text = ("{0:F1}ms | Jit {1:F2}ms" -f $uStats.Med, $uStats.AvgJit)
-                    $S.RangeText = ("Unloaded Min/Med/P90/P95: {0:F1}/{1:F1}/{2:F1}/{3:F1} ms" -f $uStats.Min, $uStats.Med, $uStats.P90, $uStats.P95)
-                    $S.Hop3Text  = ("{0:F1} ms (Jit {1:F2})" -f $uStats.Med, $uStats.AvgJit)
+                    $S.UnloadedLatMs = $uStats.Med
+                    $S.UnloadedJitMs = if ($uUpOw -and $uDnOw) { [Math]::Max($uUpOw.AvgJit, $uDnOw.AvgJit) } else { $uStats.AvgJit }
+                    if ($uUpOw -and $uDnOw) {
+                        $S.UpOneWayJitMs = $uUpOw.AvgJit; $S.DnOneWayJitMs = $uDnOw.AvgJit
+                        $S.UpOneWaySpreadMs = $uUpOw.SpreadP95; $S.DnOneWaySpreadMs = $uDnOw.SpreadP95
+                        $S.Step1Text = ("{0:F1}ms | {1}{2:F2} {3}{4:F2}" -f $uStats.Med, $upA, $uUpOw.AvgJit, $dnA, $uDnOw.AvgJit)
+                        $S.Hop3Text  = ("{0:F1}ms ({1}{2:F2} {3}{4:F2})" -f $uStats.Med, $upA, $uUpOw.AvgJit, $dnA, $uDnOw.AvgJit)
+                    } else {
+                        $S.Step1Text = ("{0:F1}ms | Jit {1:F2}ms" -f $uStats.Med, $uStats.AvgJit)
+                        $S.Hop3Text  = ("{0:F1} ms (Jit {1:F2})" -f $uStats.Med, $uStats.AvgJit)
+                    }
+                    $S.RangeText = ("UDP Min/Med/P90/P95: {0:F1}/{1:F1}/{2:F1}/{3:F1} ms" -f $uStats.Min, $uStats.Med, $uStats.P90, $uStats.P95)
                 }
                 if ($S.Cancel) { break }
 
                 # PHASE 2: FULL DOWNLOAD LOAD (7.0s -> progress 24..62%)
-                $S.ActiveStep = 2; $S.PhaseStage = 2; $S.Phase = "${runTag}2/3 DOWNLOAD LOAD"; $S.Step2Text = 'Saturating...'
-                $S.Footer = "${runTag}Step 2/3: Saturating download (6 async streams) & sampling 90th-percentile throughput + loaded latency..."
+                $S.ActiveStep = 2; $S.PhaseStage = 2; $S.Phase = "${runTag}2/3 DOWNLOAD LOAD (UDP)"; $S.Step2Text = 'Saturating...'
+                $S.Footer = "${runTag}Step 2/3: Saturating download (6 async streams) & measuring One-Way UDP Download ($dnA) jitter..."
                 $engine.StartDownload(6)
                 $dlList   = New-Object System.Collections.Generic.List[double]
+                $dlUpRaw  = New-Object System.Collections.Generic.List[double]
+                $dlDnRaw  = New-Object System.Collections.Generic.List[double]
                 $dlGwList = New-Object System.Collections.Generic.List[double]
                 $dlBuckets = New-Object System.Collections.Generic.List[double]
                 $dlDur = 7.0; $dlSw = [Diagnostics.Stopwatch]::StartNew()
@@ -6593,49 +6845,45 @@ function Get-NetLabFullTestScript {
                         if ($inst -gt $S.DlPeakMbps) { $S.DlPeakMbps = $inst }
                         if ($dlBuckets.Count -ge 3) {
                             $p90Live = Get-NetPercentile -Values $dlBuckets.ToArray() -Percentile 90
-                            $S.DlP90Mbps = $p90Live
-                            $S.DlMbps    = $p90Live
-                        } else {
-                            $S.DlMbps = $inst
-                        }
-                        $S.SparkDirty = $true
-                        $lastB = $curB; $lastT = $el
+                            $S.DlP90Mbps = $p90Live; $S.DlMbps = $p90Live
+                        } else { $S.DlMbps = $inst }
+                        $S.SparkDirty = $true; $lastB = $curB; $lastT = $el
                     }
                     $S.Sent++; $S.LoadedSent++
-                    $pr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 800 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
-                    if ($pr.Ok) { & $pushSample $pr.Ms 2 ([ref]$prevMs) ([ref]$rfcVal) $dlList ($el -ge 0.9) } else { $S.Lost++; $S.LoadedLost++ }
-                    if (($tk % 3 -eq 0) -and $gw -and $el -ge 0.9) {
+                    $pr = & $probeOneTick ($el -ge 0.9) $dlUpRaw $dlDnRaw ([ref]$prevUp) ([ref]$prevDn)
+                    if ($pr.Ok) { & $pushSample $pr.Ms 2 ([ref]$prevMs) ([ref]$rfcVal) $dlList ($el -ge 0.9) $pr.InstJit }
+                    if (-not $pr.LossOk) { $S.Lost++; $S.LoadedLost++ }
+                    if (($tk % 4 -eq 0) -and $gw -and $el -ge 0.9) {
                         $r1 = Test-NetTargetProbe -TargetIp $gw -ProbeMode 'ICMP' -TimeoutMs 300 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
                         if ($r1.Ok) { $dlGwList.Add($r1.Ms) }
                     }
-                    $tk++; Start-Sleep -Milliseconds 140
+                    $tk++; Start-Sleep -Milliseconds $lSleepMs
                 }
                 $dlSec = [Math]::Max(0.5, $dlSw.Elapsed.TotalSeconds); $dlFinalBytes = $engine.TotalBytes; $engine.Stop()
                 $dlAvgMbps = ($dlFinalBytes * 8.0) / ($dlSec * 1000000.0)
-                if ($dlBuckets.Count -ge 4) {
-                    $S.DlP90Mbps = Get-NetPercentile -Values $dlBuckets.ToArray() -Percentile 90
-                    $S.DlMbps    = $S.DlP90Mbps
-                } else {
-                    $S.DlP90Mbps = $dlAvgMbps; $S.DlMbps = $dlAvgMbps
-                }
+                if ($dlBuckets.Count -ge 4) { $S.DlP90Mbps = Get-NetPercentile -Values $dlBuckets.ToArray() -Percentile 90; $S.DlMbps = $S.DlP90Mbps }
+                else { $S.DlP90Mbps = $dlAvgMbps; $S.DlMbps = $dlAvgMbps }
                 $S.SparkDirty = $true
                 $dlStats = Get-NetLatencyStats -Values $dlList.ToArray()
                 $dlGwStats = Get-NetLatencyStats -Values $dlGwList.ToArray()
+                $dlDnOw = if ($dlDnRaw.Count -ge 3) { [WindowsHeroUdpProbe]::ComputeOneWay($dlDnRaw.ToArray()) } else { $null }
                 $dlBloatMed = if ($dlStats -and $uStats) { [Math]::Max(0.0, $dlStats.Med - $uStats.Med) } else { 0.0 }
                 $dlBloatP95 = if ($dlStats -and $uStats) { [Math]::Max(0.0, $dlStats.P95 - $uStats.P95) } else { 0.0 }
                 $S.DlBloatMed = $dlBloatMed; $S.DlBloatP95 = $dlBloatP95
-                if ($dlStats) { $S.DistDl = $dlStats; $S.DlLatMs = $dlStats.Med; $S.DlJitMs = $dlStats.AvgJit; $S.DistDirty = $true }
-                $S.DlBloatText = ("DL Active: +{0:F1}ms (P95 +{1:F1}ms)" -f $dlBloatMed, $dlBloatP95)
+                if ($dlStats) { $S.DistDl = $dlStats; $S.DlLatMs = $dlStats.Med; $S.DlJitMs = if ($dlDnOw) { $dlDnOw.AvgJit } else { $dlStats.AvgJit }; $S.DistDirty = $true }
+                $S.DlBloatText = if ($dlDnOw) { ("DL Active: +{0:F1}ms | {1}Jit {2:F2}ms" -f $dlBloatMed, $dnA, $dlDnOw.AvgJit) } else { ("DL Active: +{0:F1}ms (P95 +{1:F1}ms)" -f $dlBloatMed, $dlBloatP95) }
                 $S.Step2Text   = ("{0:F0} Mbps | +{1:F1}ms" -f $S.DlMbps, $dlBloatMed)
                 if ($S.Cancel) { break }
 
                 Start-Sleep -Milliseconds 300
 
                 # PHASE 3: FULL UPLOAD LOAD (7.0s -> progress 62..100%)
-                $S.ActiveStep = 3; $S.PhaseStage = 3; $S.Phase = "${runTag}3/3 UPLOAD LOAD"; $S.Step3Text = 'Saturating...'
-                $S.Footer = "${runTag}Step 3/3: Saturating upload (4 async streams) & sampling 90th-percentile throughput + loaded latency..."
+                $S.ActiveStep = 3; $S.PhaseStage = 3; $S.Phase = "${runTag}3/3 UPLOAD LOAD (UDP)"; $S.Step3Text = 'Saturating...'
+                $S.Footer = "${runTag}Step 3/3: Saturating upload (4 async streams) & measuring One-Way UDP Upload ($upA) jitter..."
                 $engine.StartUpload(4)
                 $ulList   = New-Object System.Collections.Generic.List[double]
+                $ulUpRaw  = New-Object System.Collections.Generic.List[double]
+                $ulDnRaw  = New-Object System.Collections.Generic.List[double]
                 $ulGwList = New-Object System.Collections.Generic.List[double]
                 $ulBuckets = New-Object System.Collections.Generic.List[double]
                 $ulDur = 7.0; $ulSw = [Diagnostics.Stopwatch]::StartNew()
@@ -6651,47 +6899,41 @@ function Get-NetLabFullTestScript {
                         if ($inst -gt $S.UlPeakMbps) { $S.UlPeakMbps = $inst }
                         if ($ulBuckets.Count -ge 3) {
                             $p90Live = Get-NetPercentile -Values $ulBuckets.ToArray() -Percentile 90
-                            $S.UlP90Mbps = $p90Live
-                            $S.UlMbps    = $p90Live
-                        } else {
-                            $S.UlMbps = $inst
-                        }
-                        $S.SparkDirty = $true
-                        $lastB = $curB; $lastT = $el
+                            $S.UlP90Mbps = $p90Live; $S.UlMbps = $p90Live
+                        } else { $S.UlMbps = $inst }
+                        $S.SparkDirty = $true; $lastB = $curB; $lastT = $el
                     }
                     $S.Sent++; $S.LoadedSent++
-                    $pr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 800 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
-                    if ($pr.Ok) { & $pushSample $pr.Ms 3 ([ref]$prevMs) ([ref]$rfcVal) $ulList ($el -ge 0.9) } else { $S.Lost++; $S.LoadedLost++ }
-                    if (($tk % 3 -eq 0) -and $gw -and $el -ge 0.9) {
+                    $pr = & $probeOneTick ($el -ge 0.9) $ulUpRaw $ulDnRaw ([ref]$prevUp) ([ref]$prevDn)
+                    if ($pr.Ok) { & $pushSample $pr.Ms 3 ([ref]$prevMs) ([ref]$rfcVal) $ulList ($el -ge 0.9) $pr.InstJit }
+                    if (-not $pr.LossOk) { $S.Lost++; $S.LoadedLost++ }
+                    if (($tk % 4 -eq 0) -and $gw -and $el -ge 0.9) {
                         $r1 = Test-NetTargetProbe -TargetIp $gw -ProbeMode 'ICMP' -TimeoutMs 300 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
                         if ($r1.Ok) { $ulGwList.Add($r1.Ms) }
                     }
-                    $tk++; Start-Sleep -Milliseconds 140
+                    $tk++; Start-Sleep -Milliseconds $lSleepMs
                 }
                 $ulSec = [Math]::Max(0.5, $ulSw.Elapsed.TotalSeconds); $ulFinalBytes = $engine.TotalBytes; $engine.Stop()
                 $ulAvgMbps = ($ulFinalBytes * 8.0) / ($ulSec * 1000000.0)
-                if ($ulBuckets.Count -ge 4) {
-                    $S.UlP90Mbps = Get-NetPercentile -Values $ulBuckets.ToArray() -Percentile 90
-                    $S.UlMbps    = $S.UlP90Mbps
-                } else {
-                    $S.UlP90Mbps = $ulAvgMbps; $S.UlMbps = $ulAvgMbps
-                }
+                if ($ulBuckets.Count -ge 4) { $S.UlP90Mbps = Get-NetPercentile -Values $ulBuckets.ToArray() -Percentile 90; $S.UlMbps = $S.UlP90Mbps }
+                else { $S.UlP90Mbps = $ulAvgMbps; $S.UlMbps = $ulAvgMbps }
                 $S.SparkDirty = $true
                 $ulStats = Get-NetLatencyStats -Values $ulList.ToArray()
                 $ulGwStats = Get-NetLatencyStats -Values $ulGwList.ToArray()
+                $ulUpOw = if ($ulUpRaw.Count -ge 3) { [WindowsHeroUdpProbe]::ComputeOneWay($ulUpRaw.ToArray()) } else { $null }
                 $ulBloatMed = if ($ulStats -and $uStats) { [Math]::Max(0.0, $ulStats.Med - $uStats.Med) } else { 0.0 }
                 $ulBloatP95 = if ($ulStats -and $uStats) { [Math]::Max(0.0, $ulStats.P95 - $uStats.P95) } else { 0.0 }
                 $S.UlBloatMed = $ulBloatMed; $S.UlBloatP95 = $ulBloatP95
-                if ($ulStats) { $S.DistUl = $ulStats; $S.UlLatMs = $ulStats.Med; $S.UlJitMs = $ulStats.AvgJit; $S.DistDirty = $true }
-                $S.UlBloatText = ("UL Active: +{0:F1}ms (P95 +{1:F1}ms)" -f $ulBloatMed, $ulBloatP95)
+                if ($ulStats) { $S.DistUl = $ulStats; $S.UlLatMs = $ulStats.Med; $S.UlJitMs = if ($ulUpOw) { $ulUpOw.AvgJit } else { $ulStats.AvgJit }; $S.DistDirty = $true }
+                $S.UlBloatText = if ($ulUpOw) { ("UL Active: +{0:F1}ms | {1}Jit {2:F2}ms" -f $ulBloatMed, $upA, $ulUpOw.AvgJit) } else { ("UL Active: +{0:F1}ms (P95 +{1:F1}ms)" -f $ulBloatMed, $ulBloatP95) }
                 $S.Step3Text   = ("{0:F0} Mbps | +{1:F1}ms" -f $S.UlMbps, $ulBloatMed)
 
-                # QUALITY SCORES + BUFFERBLOAT GRADE
+                # QUALITY SCORES + BUFFERBLOAT GRADE (Real Unloaded UDP Loss - zero false ICMP drops)
                 $lossPct = if ($S.UnloadedSent -gt 0) { ($S.UnloadedLost * 100.0) / $S.UnloadedSent } elseif ($S.Sent -gt 0) { ($S.Lost * 100.0) / $S.Sent } else { 0.0 }
                 $S.LossPct = $lossPct
                 $S.ReceivedPct = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $lossPct))
                 $uMed = if ($uStats) { $uStats.Med } else { 20.0 }
-                $uJit = if ($uStats) { $uStats.AvgJit } else { 2.0 }
+                $uJit = if ($uUpOw -and $uDnOw) { [Math]::Max($uUpOw.AvgJit, $uDnOw.AvgJit) } elseif ($uStats) { $uStats.AvgJit } else { 2.0 }
 
                 $qRes = Get-NetQualityAndGrade -UnloadedMed $uMed -UnloadedJit $uJit -LossPct $lossPct `
                     -DlMbps $S.DlMbps -DlBloatMed $dlBloatMed -DlBloatP95 $dlBloatP95 `
@@ -6705,36 +6947,43 @@ function Get-NetLabFullTestScript {
                 $S.AimRtc        = $qRes.AimRtc
                 $S.AimRtcPips    = $qRes.AimRtcPips
 
-                # SMART NETWORK DIAGNOSTICS (Numeric bps check + Multi-Gig ISP guard + Wi-Fi alert)
+                # SMART NETWORK DIAGNOSTICS (Direct One-Way UDP PON DBA proof + BNG check + Wi-Fi alert)
                 $S.DetectedBng1G = $false
                 $S.DetectedMultiGigIsp = ($S.DlMbps -gt 1300.0)
                 $notes = New-Object System.Collections.Generic.List[string]
                 if ($S.IsGamingOnWifi) {
                     $notes.Add("Wi-Fi active ($($S.WifiAdapterName)): switch to wired Ethernet for lowest FPS jitter & packet loss.")
                 }
-                if ($uGwStats -and $uIspStats -and $uGwStats.Spread95 -lt 1.0 -and $uIspStats.Spread95 -ge 1.4 -and $uIspStats.Spread95 -le 3.5) {
+                if ($uUpOw -and $uDnOw -and $uUpOw.SpreadP95 -ge 0.85 -and $uUpOw.SpreadP95 -le 3.5 -and $uDnOw.SpreadP95 -le 0.30) {
+                    $notes.Add(("GPON/XGS-PON optical DBA proven via One-Way UDP ({0} UL {1:F2}ms jit / {2:F2}ms spread vs {3} DL {4:F2}ms jit)." -f $upA, $uUpOw.AvgJit, $uUpOw.SpreadP95, $dnA, $uDnOw.AvgJit))
+                } elseif ($uGwStats -and $uIspStats -and $uGwStats.Spread95 -lt 1.0 -and $uIspStats.Spread95 -ge 1.4 -and $uIspStats.Spread95 -le 3.5) {
                     $notes.Add(("PON fiber DBA detected (LAN {0:F2}ms -> ISP Hop {1:F2}ms: normal ~1-2ms optical scheduling)." -f $uGwStats.Spread95, $uIspStats.Spread95))
+                }
+                if ($S.RelayIcmpDrops -gt 0 -and $lossPct -eq 0) {
+                    $notes.Add("Relay rate-limited ICMP ($($S.RelayIcmpDrops)x) - verified 0.0% real UDP packet loss.")
                 }
                 if ($dlBloatP95 -gt 12 -and $dlGwStats -and $uGwStats -and ($dlGwStats.P95 - $uGwStats.P95) -lt 3) {
                     $isAbove1GNic = ($S.LinkSpeedBps -gt 1000000000) -or ($S.LinkSpeed -match '(2[.,]5|5|10|25|40|100)\s*Gbps')
                     if ($isAbove1GNic -and $S.DlMbps -gt 940 -and $S.DlMbps -le 1300) {
                         $S.DetectedBng1G = $true
-                        $notes.Add(("Over-provisioned ~1G ISP BNG bloat detected (+{0:F0}ms P95)! Click '1-Click Network Optimize' to auto-bypass it." -f $dlBloatP95))
+                        $notes.Add(("Over-provisioned ~1G ISP BNG bloat detected (+{0:F0}ms P95)! Click '1-Click Net Optimize' to auto-bypass it." -f $dlBloatP95))
                     } else {
                         $notes.Add(("Download bloat (+{0:F0}ms P95) is inside ISP/router (router SQM CAKE/FQ_CoDel eliminates it network-wide)." -f $dlBloatP95))
                     }
                 }
                 if ($ulGwStats -and $uGwStats -and ($ulGwStats.Med - $uGwStats.Med) -gt 8) {
-                    $notes.Add(("Upload bloat (+{0:F1}ms to Router) is in your PC TX queue - click '1-Click Network Optimize'." -f ($ulGwStats.Med - $uGwStats.Med)))
+                    $notes.Add(("Upload bloat (+{0:F1}ms to Router) is in your PC TX queue - click '1-Click Net Optimize'." -f ($ulGwStats.Med - $uGwStats.Med)))
                 }
                 if ($notes.Count -eq 0) {
-                    $notes.Add(("Grade {0} | FPS Gaming: {1} | Streaming: {2} | Voice/RTC: {3} (Unloaded {4:F1}ms, DL +{5:F1}ms @ {6:F0} Mbps P90, UL +{7:F1}ms @ {8:F0} Mbps P90)." -f `
-                        $S.Grade, $S.AimGame, $S.AimStream, $S.AimRtc, $uMed, $dlBloatMed, $S.DlMbps, $ulBloatMed, $S.UlMbps))
+                    $owTag = if ($uUpOw -and $uDnOw) { (" | UDP {0}{1:F2}ms {2}{3:F2}ms" -f $upA, $uUpOw.AvgJit, $dnA, $uDnOw.AvgJit) } else { "" }
+                    $notes.Add(("Grade {0} | FPS Gaming: {1} | Streaming: {2} | Voice/RTC: {3} (Unloaded {4:F1}ms{5}, DL +{6:F1}ms @ {7:F0} Mbps, UL +{8:F1}ms @ {9:F0} Mbps)." -f `
+                        $S.Grade, $S.AimGame, $S.AimStream, $S.AimRtc, $uMed, $owTag, $dlBloatMed, $S.DlMbps, $ulBloatMed, $S.UlMbps))
                 }
                 $S.Verdict = ($notes -join ' ')
                 $S.ActiveStep = 0; $S.PhaseStage = 4; $S.PhaseProgressPct = 100.0
                 $S.Phase = "${runTag}COMPLETE - Grade $($S.Grade)"
                 if ($uStats) { $S.LivePing = $uStats.Med; $S.AvgJit = $uStats.AvgJit; $S.RfcJit = $uStats.RfcJit; $S.TargetPingMs = [Math]::Round($uStats.Med, 1) }
+                if ($uUpOw -and $uDnOw) { $S.UpOneWayJitMs = $uUpOw.AvgJit; $S.DnOneWayJitMs = $uDnOw.AvgJit; $S.UnloadedJitMs = [Math]::Max($uUpOw.AvgJit, $uDnOw.AvgJit) }
                 $S.MapDirty = $true
                 $S.Footer = "${runTag}Finished! Bloat Grade: $($S.Grade) | FPS Gaming: $($S.AimGame) | Streaming: $($S.AimStream) | Voice/RTC: $($S.AimRtc)"
 
@@ -6744,6 +6993,7 @@ function Get-NetLabFullTestScript {
                 }
             } while ($S.LoopEnabled -and -not $S.Cancel)
         } finally {
+            if ($udpProbe) { $udpProbe.Dispose() }
             $engine.Stop(); $engine.Dispose()
             $S.ActiveStep = 0; $S.Running = $false; $S.Mode = 'IDLE'
         }
@@ -6754,54 +7004,115 @@ function Get-NetLabLiveMonitorScript {
     return {
         param($S)
         $S.Running = $true; $S.Mode = 'MONITOR'; $S.Cancel = $false; $S.ActiveStep = 1; $S.PhaseStage = 1
-        $S.Phase = 'LIVE MONITOR (5Hz CLEAN PROBE)'
-        $S.Sent = 0; $S.Lost = 0; $S.UnloadedSent = 0; $S.UnloadedLost = 0; $S.LoadedSent = 0; $S.LoadedLost = 0
+        $S.Sent = 0; $S.Lost = 0; $S.UnloadedSent = 0; $S.UnloadedLost = 0; $S.LoadedSent = 0; $S.LoadedLost = 0; $S.RelayIcmpDrops = 0
+        $S.UpOneWayJitMs = $null; $S.DnOneWayJitMs = $null; $S.UpOneWaySpreadMs = $null; $S.DnOneWaySpreadMs = $null
         $S.LossPct = 0.0; $S.ReceivedPct = 100.0
         [void]$S.PingHistory.Clear(); [void]$S.JitterHistory.Clear(); [void]$S.PhaseHistory.Clear()
 
+        $null = Initialize-NetSpeedEngine
         $target = [string]$S.TargetIp
-        $probeMode = if ($S.TargetProbe) { [string]$S.TargetProbe } else { 'ICMP' }
-        if ($target -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+        $probeMode = if ($S.TargetProbe) { [string]$S.TargetProbe } else { 'UDP123' }
+        $isDirectUdp = ($probeMode -eq 'UDP123' -or $target -in @('162.159.200.1','216.239.35.12'))
+        if (-not $isDirectUdp -and $target -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
             try {
                 $ipObj = [System.Net.Dns]::GetHostAddresses($target) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
                 if ($ipObj) { $target = $ipObj.IPAddressToString }
             } catch {}
         }
 
+        $udpIp = if ($isDirectUdp) { $target } elseif ($S.UdpTargetIp) { [string]$S.UdpTargetIp } else { '162.159.200.1' }
+        $udpProbe = $null; $udpWorks = $false
+        foreach ($tryIp in @($udpIp, '162.159.200.1', '216.239.35.12') | Select-Object -Unique) {
+            try {
+                $cand = New-Object WindowsHeroUdpProbe($tryIp, 900, 27017)
+                $w1 = $cand.ProbeOnce(); $w2 = $cand.ProbeOnce(); $w3 = $cand.ProbeOnce()
+                if ($w1.Success -or $w2.Success -or $w3.Success) { $udpProbe = $cand; $udpWorks = $true; $S.UdpTargetIp = $tryIp; break }
+                $cand.Dispose()
+            } catch {}
+        }
+        $S.UdpActive = $udpWorks
+        $S.Phase = if ($udpWorks) { 'LIVE MONITOR (10Hz ONE-WAY UDP)' } else { 'LIVE MONITOR (4Hz ICMP FALLBACK)' }
+
         $ping = New-Object System.Net.NetworkInformation.Ping
         $sw = New-Object System.Diagnostics.Stopwatch; $frameSw = New-Object System.Diagnostics.Stopwatch
         $buf = New-Object byte[] 32; $opts = New-Object System.Net.NetworkInformation.PingOptions(64, $true)
-        $winList = New-Object System.Collections.Generic.List[double]; $prevMs = -1.0; $rfc = 0.0
-        $S.Footer = "Live latency monitor on $($S.TargetName) (rate-limit-safe 5Hz probe). Click 'Stop' anytime."
+        $winList = New-Object System.Collections.Generic.List[double]
+        $upWin   = New-Object System.Collections.Generic.List[double]
+        $dnWin   = New-Object System.Collections.Generic.List[double]
+        $prevMs = -1.0; $rfc = 0.0; $prevUp = [double]::NaN; $prevDn = [double]::NaN
+        $upA = [char]0x2191; $dnA = [char]0x2193
+        $cadenceMs = if ($isDirectUdp -and $udpWorks) { 100 } else { 250 }
+        $S.Footer = if ($udpWorks) { "Live One-Way UDP monitor on $($S.TargetName) ($upA UL & $dnA DL separated, zero false ICMP loss). Click 'Stop' anytime." } else { "Live CoPP-safe ICMP monitor on $($S.TargetName). Click 'Stop' anytime." }
 
+        try {
         while (-not $S.Cancel) {
             $frameSw.Restart(); $S.Sent++; $S.UnloadedSent++
-            $pr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 800 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
-            if ($pr.Ok) {
-                $ms = $pr.Ms
+            $ok = $false; $lossOk = $false; $ms = 0.0; $instJit = -1.0
+            if ($isDirectUdp -and $udpWorks) {
+                $us = $udpProbe.ProbeOnce()
+                if ($us.Success) {
+                    $ok = $true; $lossOk = $true; $ms = $us.RttMs
+                    $upWin.Add($us.UpRawMs); $dnWin.Add($us.DnRawMs)
+                    while ($upWin.Count -gt 120) { $upWin.RemoveAt(0); $dnWin.RemoveAt(0) }
+                    if ($prevUp -ne [double]::NaN) { $instJit = [Math]::Max([Math]::Abs($us.UpRawMs - $prevUp), [Math]::Abs($us.DnRawMs - $prevDn)) }
+                    $prevUp = $us.UpRawMs; $prevDn = $us.DnRawMs
+                }
+            } else {
+                $pr = Test-NetTargetProbe -TargetIp $target -ProbeMode $probeMode -TimeoutMs 1000 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
+                if ($pr.Ok) { $ok = $true; $ms = $pr.Ms }
+                if ($udpWorks) {
+                    $us = $udpProbe.ProbeOnce()
+                    if ($us.Success) {
+                        $lossOk = $true
+                        if (-not $ok) { $S.RelayIcmpDrops++ }
+                        $upWin.Add($us.UpRawMs); $dnWin.Add($us.DnRawMs)
+                        while ($upWin.Count -gt 120) { $upWin.RemoveAt(0); $dnWin.RemoveAt(0) }
+                        if ($prevUp -ne [double]::NaN) { $instJit = [Math]::Max([Math]::Abs($us.UpRawMs - $prevUp), [Math]::Abs($us.DnRawMs - $prevDn)) }
+                        $prevUp = $us.UpRawMs; $prevDn = $us.DnRawMs
+                    }
+                } else {
+                    if (-not $ok -and $probeMode -eq 'ICMP') {
+                        Start-Sleep -Milliseconds 35
+                        $pr2 = Test-NetTargetProbe -TargetIp $target -ProbeMode 'ICMP' -TimeoutMs 1000 -PingObj $ping -Buf $buf -PingOpts $opts -StopwatchObj $sw
+                        if ($pr2.Ok) { $ok = $true; $ms = $pr2.Ms }
+                    }
+                    $lossOk = $ok
+                }
+            }
+
+            if ($ok) {
                 $winList.Add($ms); while ($winList.Count -gt 120) { $winList.RemoveAt(0) }
-                $jit = if ($prevMs -ge 0) { [Math]::Abs($ms - $prevMs) } else { 0.0 }
+                $jit = if ($instJit -ge 0) { $instJit } elseif ($prevMs -ge 0) { [Math]::Abs($ms - $prevMs) } else { 0.0 }
                 if ($prevMs -ge 0) { $rfc = $rfc + ($jit - $rfc) / 16.0 }
                 $prevMs = $ms; $S.LivePing = $ms; $S.TargetPingMs = [Math]::Round($ms, 1); $S.RfcJit = $rfc
                 [void]$S.PingHistory.Add($ms); [void]$S.JitterHistory.Add($jit); [void]$S.PhaseHistory.Add(1)
                 while ($S.PingHistory.Count -gt 120)   { $S.PingHistory.RemoveAt(0) }
                 while ($S.JitterHistory.Count -gt 120) { $S.JitterHistory.RemoveAt(0) }
                 while ($S.PhaseHistory.Count -gt 120)  { $S.PhaseHistory.RemoveAt(0) }
+                if ($upWin.Count -ge 3) {
+                    $uOw = [WindowsHeroUdpProbe]::ComputeOneWay($upWin.ToArray())
+                    $dOw = [WindowsHeroUdpProbe]::ComputeOneWay($dnWin.ToArray())
+                    $S.UpOneWayJitMs = $uOw.AvgJit; $S.DnOneWayJitMs = $dOw.AvgJit
+                    $S.UpOneWaySpreadMs = $uOw.SpreadP95; $S.DnOneWaySpreadMs = $dOw.SpreadP95
+                }
                 if ($winList.Count -ge 2) {
                     $stNow = Get-NetLatencyStats -Values $winList.ToArray()
                     if ($stNow) {
-                        $S.AvgJit = $stNow.AvgJit; $S.UnloadedLatMs = $stNow.Med; $S.UnloadedJitMs = $stNow.AvgJit
-                        $S.RangeText = ("Live Min/Med/P90/P95: {0:F1}/{1:F1}/{2:F1}/{3:F1} ms" -f $stNow.Min, $stNow.Med, $stNow.P90, $stNow.P95)
-                        $S.Hop3Text  = ("{0:F1} ms (Jit {1:F2})" -f $stNow.Med, $stNow.AvgJit)
+                        $S.AvgJit = $stNow.AvgJit; $S.UnloadedLatMs = $stNow.Med
+                        $S.UnloadedJitMs = if ($null -ne $S.UpOneWayJitMs -and $null -ne $S.DnOneWayJitMs) { [Math]::Max([double]$S.UpOneWayJitMs, [double]$S.DnOneWayJitMs) } else { $stNow.AvgJit }
+                        $S.RangeText = ("Live UDP Min/Med/P90/P95: {0:F1}/{1:F1}/{2:F1}/{3:F1} ms" -f $stNow.Min, $stNow.Med, $stNow.P90, $stNow.P95)
+                        $S.Hop3Text  = if ($null -ne $S.UpOneWayJitMs -and $null -ne $S.DnOneWayJitMs) { ("{0:F1}ms ({1}{2:F2} {3}{4:F2})" -f $stNow.Med, $upA, $S.UpOneWayJitMs, $dnA, $S.DnOneWayJitMs) } else { ("{0:F1} ms (Jit {1:F2})" -f $stNow.Med, $stNow.AvgJit) }
                         if ($winList.Count % 4 -eq 0) { $S.DistU = $stNow; $S.DistDirty = $true }
                     }
                 }
-            } else { $S.Lost++; $S.UnloadedLost++ }
+            }
+            if (-not $lossOk) { $S.Lost++; $S.UnloadedLost++ }
             $S.LossPct = if ($S.Sent -gt 0) { ($S.Lost * 100.0) / $S.Sent } else { 0.0 }
             $S.ReceivedPct = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $S.LossPct))
-            $rem = [int](200 - $frameSw.Elapsed.TotalMilliseconds)
+            $rem = [int]($cadenceMs - $frameSw.Elapsed.TotalMilliseconds)
             if ($rem -gt 1) { Start-Sleep -Milliseconds $rem }
         }
+        } finally { if ($udpProbe) { $udpProbe.Dispose() } }
         $S.ActiveStep = 0; $S.PhaseStage = 0; $S.Phase = 'IDLE - Monitor stopped'; $S.Running = $false; $S.Mode = 'IDLE'
     }
 }
@@ -6900,7 +7211,7 @@ function Render-NetSparklineCanvas {
     }
 
     # Gradient Area Polygon + Crisp Polyline
-    $strokeCol = [Windows.Media.ColorConverter]::ConvertFromString($StrokeHex)
+    $strokeCol = [Windows.Media.ColorConverter]::ConvertFromString((Convert-ThemeHex $StrokeHex $script:IsLightTheme))
     $grad = New-Object Windows.Media.LinearGradientBrush
     $grad.StartPoint = New-Object Windows.Point(0, 0); $grad.EndPoint = New-Object Windows.Point(0, 1)
     [void]$grad.GradientStops.Add((New-Object Windows.Media.GradientStop ([Windows.Media.Color]::FromArgb(88, $strokeCol.R, $strokeCol.G, $strokeCol.B), 0.0)))
@@ -6997,7 +7308,7 @@ function Render-NetSingleBoxPlot {
     }
 
     # IQR Box (P25 -> P75)
-    $colObj = [Windows.Media.ColorConverter]::ConvertFromString($AccentHex)
+    $colObj = [Windows.Media.ColorConverter]::ConvertFromString((Convert-ThemeHex $AccentHex $script:IsLightTheme))
     $boxFill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]::FromArgb(115, $colObj.R, $colObj.G, $colObj.B))
     $bx = New-Object Windows.Shapes.Rectangle
     $bx.Width = [Math]::Max(4.0, $xP75 - $xP25); $bx.Height = 9.0; $bx.RadiusX = 2; $bx.RadiusY = 2
@@ -7005,10 +7316,10 @@ function Render-NetSingleBoxPlot {
     [Windows.Controls.Canvas]::SetLeft($bx, $xP25); [Windows.Controls.Canvas]::SetTop($bx, $boxY - 4.5)
     [void]$Canvas.Children.Add($bx)
 
-    # Crisp White Median Tick
+    # Crisp High-Contrast Median Tick
     $mt = New-Object Windows.Shapes.Line
     $mt.X1 = $xMed; $mt.X2 = $xMed; $mt.Y1 = $boxY - 6.0; $mt.Y2 = $boxY + 6.0
-    $mt.Stroke = $BrushConv.ConvertFrom('#FFFFFF'); $mt.StrokeThickness = 2.0
+    $mt.Stroke = $BrushConv.ConvertFrom($(if ($script:IsLightTheme) { '#111827' } else { '#FFFFFF' })); $mt.StrokeThickness = 2.0
     [void]$Canvas.Children.Add($mt)
 
     # Individual Sample Scatter Dots (deterministic subtle jitter beneath whisker)
@@ -7156,7 +7467,8 @@ function Render-NetRouteMapCanvas {
             'VALVE'    { '#38BDF8' }
             default    { '#94A3B8' }
         }
-        $dotCol = if ($isSel) { '#FFFFFF' } else { $tagCol }
+        $selInk = if ($script:IsLightTheme) { '#111827' } else { '#FFFFFF' }
+        $dotCol = if ($isSel) { $selInk } else { $tagCol }
         $sz = if ($isSel) { 8.5 } elseif ($isZoomed) { 6.2 } else { 4.6 }
         $el = New-Object Windows.Shapes.Ellipse; $el.Width = $sz; $el.Height = $sz; $el.Fill = $BrushConv.ConvertFrom($dotCol)
         if ($isSel) { $el.Stroke = $BrushConv.ConvertFrom($tagCol); $el.StrokeThickness = 2 }
@@ -7177,7 +7489,7 @@ function Render-NetRouteMapCanvas {
                 $tag.Text = ("{0} {1:F0}ms" -f $srv.Code, $srv.PingMs)
                 $tag.FontSize = 8.2; $tag.FontFamily = New-Object Windows.Media.FontFamily('Consolas')
                 $tag.FontWeight = if ($isSel) { 'Bold' } else { 'Normal' }
-                $tag.Foreground = $BrushConv.ConvertFrom($(if ($isSel) { '#FFFFFF' } else { $tagCol }))
+                $tag.Foreground = $BrushConv.ConvertFrom($(if ($isSel) { $selInk } else { $tagCol }))
                 [Windows.Controls.Canvas]::SetLeft($tag, $lx); [Windows.Controls.Canvas]::SetTop($tag, $ly)
                 [void]$Canvas.Children.Add($tag)
             }
@@ -7465,7 +7777,7 @@ function Render-NetWaveformFrame {
 $script:WpfXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="WindowsHero v1.0 - Universal Windows 11 Gaming Optimizer, Network Lab &amp; BIOS/RAM Inspector"
+        Title="WindowsHero v1.1 - All-in-One Windows 11 Gaming Optimizer, One-Way UDP Lab &amp; BIOS/RAM Inspector"
         Width="1280" Height="870" MinWidth="1120" MinHeight="750"
         WindowStartupLocation="CenterScreen"
         SnapsToDevicePixels="True" UseLayoutRounding="True"
@@ -7702,7 +8014,7 @@ $script:WpfXaml = @"
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock Text="WindowsHero" FontSize="20" FontWeight="Bold" Foreground="#F4F4F5" VerticalAlignment="Center"/>
                             <Border Background="#1E1B4B" BorderBrush="#4338CA" BorderThickness="1" CornerRadius="9" Padding="7,1" Margin="8,0,6,0" VerticalAlignment="Center">
-                                <TextBlock Text="v1.0" FontFamily="Consolas" FontSize="10" FontWeight="Bold" Foreground="#A5B4FC"/>
+                                <TextBlock Text="v1.1" FontFamily="Consolas" FontSize="10" FontWeight="Bold" Foreground="#A5B4FC"/>
                             </Border>
                             <Border x:Name="AdminBadge" Background="#18181B" BorderBrush="#27272A" BorderThickness="1" CornerRadius="6" Padding="7,1.5" Margin="0,0,6,0" VerticalAlignment="Center">
                                 <TextBlock x:Name="AdminBadgeText" Text="CHECKING..." FontSize="9.8" FontWeight="Bold" Foreground="#A1A1AA"/>
@@ -8176,8 +8488,8 @@ $script:WpfXaml = @"
                                     <Button x:Name="BtnNetRunTest" Content="Run Bufferbloat Test" Style="{StaticResource HeroBtn}" Height="32" Padding="14,0" FontSize="11.8" Margin="0,0,6,0"/>
                                     <Button x:Name="BtnNetLoop" Content="Loop: OFF" Style="{StaticResource ActionBtn}" Height="32" Padding="10,0" FontSize="11" Margin="0,0,6,0"
                                             ToolTip="Continuously repeats the 3-phase bufferbloat test until stopped"/>
-                                    <Button x:Name="BtnNetMonitor" Content="Live Ping" Style="{StaticResource ActionBtn}" Height="32" Padding="10,0" FontSize="11" Margin="0,0,6,0"
-                                            ToolTip="Starts clean 5Hz live ping &amp; jitter oscilloscope without saturating bandwidth"/>
+                                    <Button x:Name="BtnNetMonitor" Content="Live UDP" Style="{StaticResource ActionBtn}" Height="32" Padding="10,0" FontSize="11" Margin="0,0,6,0"
+                                            ToolTip="Starts 10Hz pure One-Way UDP/123 oscilloscope (separate Upload/Download jitter, zero false ICMP loss)"/>
                                     <Button x:Name="BtnNetOptimize" Content="1-Click Net Optimize" Style="{StaticResource NvidiaBtn}" Height="32" Padding="11,0" FontSize="11" Margin="0,0,6,0"
                                             ToolTip="Applies full low-jitter Ethernet NIC + Safe Win11 BBRv2 stack using unified WindowsHero baseline"/>
                                     <Button x:Name="BtnNetReset" Content="Reset" Style="{StaticResource ActionBtn}" Height="32" Padding="9,0" FontSize="11"/>
@@ -8238,13 +8550,13 @@ $script:WpfXaml = @"
                                         <TextBlock x:Name="TxtNetLat" Text="-- ms" FontFamily="Consolas" FontSize="17" FontWeight="ExtraBold" Foreground="#38BDF8"/>
                                         <TextBlock x:Name="TxtNetLatSub" Text="DL --  |  UL --" FontFamily="Consolas" FontSize="9.5" Foreground="#A1A1AA" Margin="0,0,0,5" TextTrimming="CharacterEllipsis"/>
 
-                                        <TextBlock x:Name="LblNetJit" Text="JITTER" FontSize="8.8" FontWeight="Bold" Foreground="#71717A"/>
+                                        <TextBlock x:Name="LblNetJit" Text="ONE-WAY UDP JITTER" FontSize="8.8" FontWeight="Bold" Foreground="#71717A"/>
                                         <TextBlock x:Name="TxtNetJit" Text="-- ms" FontFamily="Consolas" FontSize="15.5" FontWeight="ExtraBold" Foreground="#FB923C"/>
-                                        <TextBlock x:Name="TxtNetJitSub" Text="DL --  |  UL --" FontFamily="Consolas" FontSize="9.5" Foreground="#A1A1AA" Margin="0,0,0,5" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtNetJitSub" Text="&#x2191; UL --  |  &#x2193; DL --" FontFamily="Consolas" FontSize="9.5" Foreground="#A1A1AA" Margin="0,0,0,5" TextTrimming="CharacterEllipsis"/>
 
                                         <DockPanel>
-                                            <TextBlock x:Name="LblNetLoss" Text="PACKET LOSS" FontSize="8.8" FontWeight="Bold" Foreground="#71717A" VerticalAlignment="Center"/>
-                                            <TextBlock x:Name="TxtNetLoss" Text="0%" FontFamily="Consolas" FontSize="11.5" FontWeight="ExtraBold" Foreground="#34D399" HorizontalAlignment="Right"/>
+                                            <TextBlock x:Name="LblNetLoss" Text="UDP LOSS" FontSize="8.8" FontWeight="Bold" Foreground="#71717A" VerticalAlignment="Center"/>
+                                            <TextBlock x:Name="TxtNetLoss" Text="0.0%" FontFamily="Consolas" FontSize="11.5" FontWeight="ExtraBold" Foreground="#34D399" HorizontalAlignment="Right"/>
                                         </DockPanel>
                                         <Border Background="#1A1A22" Height="5" CornerRadius="2.5" Margin="0,3,0,0">
                                             <Grid>
@@ -8397,13 +8709,12 @@ $script:WpfXaml = @"
                         </Grid>
                     </Border>
 
-                    <!-- Shared-Scale 3-Phase Latency Distribution Box-Plots Card -->
+                    <!-- Shared-Scale 3-Phase Latency Distribution Box-Plots Card (Minimalist: No Redundant Bottom Loss Bar) -->
                     <Border Grid.Column="2" Style="{StaticResource Card}">
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="*"/>
-                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
                             <DockPanel Grid.Row="0" Margin="0,0,0,6">
@@ -8465,11 +8776,6 @@ $script:WpfXaml = @"
                                     </Grid>
                                 </Border>
                             </Grid>
-
-                            <!-- Bottom Packet Delivery 100% Bar -->
-                            <Border Grid.Row="2" x:Name="BorderPktBar" Background="#064E3B" BorderBrush="#059669" BorderThickness="1" CornerRadius="6" Padding="8,3" Margin="0,6,0,0">
-                                <TextBlock x:Name="TxtNetPktBar" Text="Packet Delivery: Received 100% (0/0)" FontFamily="Consolas" FontSize="9.8" FontWeight="Bold" Foreground="#34D399" HorizontalAlignment="Center"/>
-                            </Border>
                         </Grid>
                     </Border>
                 </Grid>
@@ -8748,7 +9054,7 @@ $script:WpfXaml = @"
 $script:CustomizeXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Customize 1-Click Optimizations - WindowsHero v1.0"
+        Title="Customize 1-Click Optimizations - WindowsHero v1.1"
         Width="680" Height="620" ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         SnapsToDevicePixels="True" UseLayoutRounding="True"
@@ -8903,39 +9209,173 @@ $script:CustomizeXaml = @"
                 <Button x:Name="BtnSelectAll" Content="Recommended Defaults" Style="{StaticResource ModalBtn}" Margin="0,0,8,0"/>
                 <Button x:Name="BtnFpsOnly" Content="FPS Only (No Network)" Style="{StaticResource ModalBtn}"/>
             </StackPanel>
-            <Button x:Name="BtnSaveCustomize" Content="Save &amp; Close" Style="{StaticResource ModalBtn}" Background="#6366F1" BorderBrush="#818CF8" HorizontalAlignment="Right" Padding="18,8"/>
+            <Button x:Name="BtnSaveCustomize" Content="Save &amp; Close" Style="{StaticResource ModalBtn}" Background="#6366F1" BorderBrush="#818CF8" Foreground="#FFFFFF" HorizontalAlignment="Right" Padding="18,8"/>
         </DockPanel>
     </Grid>
 </Window>
 "@
 
-function Set-WindowDarkTitleBar {
-    param([Windows.Window]$Window)
+function Test-WindowsLightTheme {
+    if ($script:LightThemeOverride -eq 'Light') { return $true }
+    if ($script:LightThemeOverride -eq 'Dark')  { return $false }
+    try {
+        $p = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
+        if ($null -ne $p.AppsUseLightTheme)    { return ([int]$p.AppsUseLightTheme -eq 1) }
+        if ($null -ne $p.SystemUsesLightTheme) { return ([int]$p.SystemUsesLightTheme -eq 1) }
+    } catch {}
+    return $false
+}
+
+$script:LightThemeMap = @{
+    # Surfaces (Pure Windows 11 Mica / Fluent White)
+    '#09090B' = '#F3F3F3'
+    '#111116' = '#FFFFFF'
+    '#111114' = '#FFFFFF'
+    '#0A0A0E' = '#F8FAFC'
+    '#0A0A0D' = '#F8FAFC'
+    '#0D101B' = '#F8FAFC'
+    '#18181B' = '#F3F4F6'
+    '#181822' = '#E5E7EB'
+    '#14141A' = '#F1F5F9'
+    '#14141C' = '#F1F5F9'
+    '#13131B' = '#F1F5F9'
+    '#16161F' = '#E2E8F0'
+    '#191928' = '#E0E7FF'
+    '#1A1A22' = '#E5E7EB'
+    '#1F1F28' = '#E5E7EB'
+    '#1F1F2B' = '#E5E7EB'
+    '#1E1E28' = '#E5E7EB'
+    '#22222C' = '#E5E7EB'
+    '#27272A' = '#D4D4D8'
+    '#2B2B38' = '#CBD5E1'
+    '#2E2E3A' = '#CBD5E1'
+    '#3F3F46' = '#A1A1AA'
+    '#4B4B5E' = '#94A3B8'
+    '#52525B' = '#6B7280'
+    # Typography Inks (High-Contrast Fluent Dark Ink on Pure White)
+    '#F4F4F5' = '#111827'
+    '#F8FAFC' = '#111827'
+    '#E4E4E7' = '#374151'
+    '#D4D4D8' = '#374151'
+    '#A1A1AA' = '#52525B'
+    '#94A3B8' = '#52525B'
+    '#71717A' = '#6B7280'
+    '#64748B' = '#6B7280'
+    # Semantic Indigo Tints & Accents
+    '#1E1B4B' = '#E0E7FF'
+    '#171632' = '#EEF2FF'
+    '#6366F1' = '#4F46E5'
+    '#818CF8' = '#4F46E5'
+    '#A5B4FC' = '#3730A3'
+    '#C7D2FE' = '#3730A3'
+    '#A78BFA' = '#7C3AED'
+    # Semantic Emerald / Success Tints & Accents
+    '#064E3B' = '#ECFDF5'
+    '#0C1914' = '#ECFDF5'
+    '#1E3A2F' = '#A7F3D0'
+    '#065F46' = '#059669'
+    '#34D399' = '#047857'
+    '#A7F3D0' = '#065F46'
+    '#10B981' = '#059669'
+    # Semantic Amber / Warning / Revert Tints & Accents
+    '#451A03' = '#FFFBEB'
+    '#271E0B' = '#FEF3C7'
+    '#1A1208' = '#FFFBEB'
+    '#431407' = '#FFF7ED'
+    '#52401E' = '#D97706'
+    '#785A28' = '#D97706'
+    '#FBBF24' = '#B45309'
+    '#FDE68A' = '#92400E'
+    '#FDBA74' = '#C2410C'
+    '#F59E0B' = '#D97706'
+    '#FB923C' = '#EA580C'
+    # Semantic Rose / Alert / AMD Tints & Accents
+    '#4C0519' = '#FFF1F2'
+    '#2A1215' = '#FFF1F2'
+    '#4C1D24' = '#FECDD3'
+    '#7F1D1D' = '#BE123C'
+    '#881337' = '#BE123C'
+    '#FB7185' = '#BE123C'
+    '#FDA4AF' = '#9F1239'
+    '#FECDD3' = '#9F1239'
+    '#F43F5E' = '#E11D48'
+    # Semantic Sky / Cyan Tints & Accents
+    '#082F49' = '#E0F2FE'
+    '#0C4A6E' = '#E0F2FE'
+    '#38BDF8' = '#0369A1'
+    '#7DD3FC' = '#0369A1'
+    '#BAE6FD' = '#075985'
+    '#22D3EE' = '#0284C7'
+    '#E0F2FE' = '#0C4A6E'
+    # Translucent Map & Waveform Overlays
+    '#E00A0A0E' = '#EEFFFFFF'
+    '#4438BDF8' = '#550284C7'
+    '#1210B981' = '#1C059669'
+    '#14F59E0B' = '#1ED97706'
+    '#14A78BFA' = '#1E7C3AED'
+}
+
+function Convert-ThemeHex {
+    param([string]$Hex, [bool]$IsLight = $false)
+    if (-not $IsLight -or -not $Hex) { return $Hex }
+    $u = $Hex.ToUpperInvariant()
+    if ($script:LightThemeMap.ContainsKey($u)) { return $script:LightThemeMap[$u] }
+    return $Hex
+}
+
+function ConvertTo-ThemeXaml {
+    param([string]$Xaml, [bool]$IsLight = $false)
+    if (-not $IsLight) { return $Xaml }
+    return [regex]::Replace($Xaml, '#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6})\b', {
+        param($m)
+        $u = $m.Value.ToUpperInvariant()
+        if ($script:LightThemeMap.ContainsKey($u)) { return $script:LightThemeMap[$u] }
+        return $m.Value
+    })
+}
+
+function New-ThemeBrushConverter {
+    param([bool]$IsLight = $false)
+    $rawConv = New-Object Windows.Media.BrushConverter
+    $obj = New-Object PSObject
+    $obj | Add-Member -MemberType NoteProperty -Name RawConv -Value $rawConv
+    $obj | Add-Member -MemberType NoteProperty -Name IsLight -Value $IsLight
+    $obj | Add-Member -MemberType ScriptMethod -Name ConvertFrom -Value {
+        param([string]$Hex)
+        $mapped = if ($this.IsLight) { Convert-ThemeHex $Hex $true } else { $Hex }
+        return $this.RawConv.ConvertFrom($mapped)
+    }
+    return $obj
+}
+
+function Set-WindowThemeTitleBar {
+    param([Windows.Window]$Window, [bool]$IsLight = $false)
     if (-not $Window) { return }
-    if (-not ('WindowsHeroDwm' -as [type])) {
+    if (-not ('WindowsHeroDwmTheme' -as [type])) {
         $dwmCs = @'
 using System;
 using System.Runtime.InteropServices;
-public static class WindowsHeroDwm {
+public static class WindowsHeroDwmTheme {
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-    public static void ApplyDark(IntPtr hwnd) {
+    public static void Apply(IntPtr hwnd, bool isLight) {
         if (hwnd == IntPtr.Zero) return;
-        int dark = 1;
+        int dark = isLight ? 0 : 1;
         DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
-        int capColor = 0x000B0909; // BGR for #09090B
+        int capColor = isLight ? 0x00F3F3F3 : 0x000B0909; // BGR for Win11 Light #F3F3F3 vs Dark #09090B
         DwmSetWindowAttribute(hwnd, 35, ref capColor, sizeof(int));
     }
 }
 '@
         try { Add-Type -TypeDefinition $dwmCs -ErrorAction SilentlyContinue } catch {}
     }
+    $Window.Tag = $IsLight
     $Window.Add_SourceInitialized({
         param($sender, $e)
         try {
-            if ('WindowsHeroDwm' -as [type]) {
+            if ('WindowsHeroDwmTheme' -as [type]) {
                 $h = (New-Object System.Windows.Interop.WindowInteropHelper($sender)).Handle
-                [WindowsHeroDwm]::ApplyDark($h)
+                [WindowsHeroDwmTheme]::Apply($h, [bool]$sender.Tag)
             }
         } catch {}
     })
@@ -8944,9 +9384,12 @@ public static class WindowsHeroDwm {
 function Start-WindowsHeroGui {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
-    $reader = New-Object System.Xml.XmlNodeReader ([xml]$script:WpfXaml)
+    $script:IsLightTheme = Test-WindowsLightTheme
+    $isLight = [bool]$script:IsLightTheme
+    $mainXaml = ConvertTo-ThemeXaml -Xaml $script:WpfXaml -IsLight $isLight
+    $reader = New-Object System.Xml.XmlNodeReader ([xml]$mainXaml)
     $win    = [Windows.Markup.XamlReader]::Load($reader)
-    Set-WindowDarkTitleBar -Window $win
+    Set-WindowThemeTitleBar -Window $win -IsLight $isLight
 
     $controlNames = @(
         # Top Command Deck + 3-Tab Nav
@@ -8985,7 +9428,6 @@ function Start-WindowsHeroGui {
         'LblWaveHdr','TxtNetWaveLegend','CanvasNetWave','TxtNetVerdict','TxtNetWaveScale',
         'LblBoxHdr','TxtNetBoxAxis','LblBoxUnl','TxtBoxUnlMeta','CanvasBoxUnl',
         'LblBoxDl','TxtBoxDlMeta','CanvasBoxDl','LblBoxUl','TxtBoxUlMeta','CanvasBoxUl',
-        'BorderPktBar','TxtNetPktBar',
         # Tab 3 Controls (BIOS & RAM Optimizer)
         'LblBiosBannerTitle','BadgeBiosGain','TxtBiosGainChip','TxtBiosHeadline','BadgeBiosPlatform','TxtBiosPlatformChip','LblZeroRing0',
         'LblBiosSysHdr','BadgeBiosAge','TxtBiosAgeChip','TxtBiosBoard','TxtBiosVer','BadgeCpuOcStatus','TxtCpuOcChip','TxtBiosBoost','TxtBiosRebar',
@@ -9010,7 +9452,8 @@ function Start-WindowsHeroGui {
             $win.Close()
             throw "Missing WPF controls in Main Window: $($missingCtls -join ', ')"
         }
-        $cReader = New-Object System.Xml.XmlNodeReader ([xml]$script:CustomizeXaml)
+        $cXaml   = ConvertTo-ThemeXaml -Xaml $script:CustomizeXaml -IsLight $isLight
+        $cReader = New-Object System.Xml.XmlNodeReader ([xml]$cXaml)
         $cWin    = [Windows.Markup.XamlReader]::Load($cReader)
         $cMissing = @()
         foreach ($cn in @('ModTitle','ModSub','OptPowerAndUsb','OptMouseAndKeys','OptDisplayAndGame','OptCs2VideoOptimal','SubCs2VideoOptimal','OptCleanShell','OptSafeDebloat','OptRamKernelMsi','OptServicesAndTasks','OptNvidiaDrs','OptSmartGpuOc','OptNetworkBbr2','OptCloudflareDns','OptCleanShaderCaches','OptCore0Shortcut','OptLockLink1Gbps','BtnSelectAll','BtnFpsOnly','BtnSaveCustomize')) {
@@ -9019,7 +9462,7 @@ function Start-WindowsHeroGui {
         $cWin.Close()
         $win.Close()
         if ($cMissing.Count -gt 0) { throw "Missing WPF controls in Customize Modal: $($cMissing -join ', ')" }
-        Write-Host "WindowsHero v1.0 3-Tab WPF XAML Load & Control Binding ($($controlNames.Count) Main + 21 Customize controls): PASS!"
+        Write-Host "WindowsHero v1.1 3-Tab WPF XAML Load & Control Binding ($($controlNames.Count) Main + 21 Customize controls): PASS!"
         return
     }
 
@@ -9036,7 +9479,10 @@ function Start-WindowsHeroGui {
     $script:UiLang = $curLang
     $u = { param([string]$s) [regex]::Unescape($s) }
 
-    $brushConv = New-Object Windows.Media.BrushConverter
+    $brushConv = New-ThemeBrushConverter -IsLight $isLight
+    $activePillBg = if ($isLight) { '#4F46E5' } else { '#1E1B4B' }
+    $activePillBd = if ($isLight) { '#4338CA' } else { '#6366F1' }
+    $doneTileFg   = if ($isLight) { '#065F46' } else { '#ECFDF5' }
     $isAdmin = Test-IsAdmin
     if ($isAdmin) {
         $ctl.AdminBadge.Background  = $brushConv.ConvertFrom('#064E3B')
@@ -9205,9 +9651,6 @@ function Start-WindowsHeroGui {
     $stopNetActiveTest = {
         $netState.Cancel = $true
         $netState.LoopEnabled = $false
-        if ('WindowsHeroSpeedEngine' -as [type]) {
-            try { [WindowsHeroSpeedEngine]::Cancel() } catch {}
-        }
         $w = $netState.ActiveWorker
         if ($w -and $w.Ps) {
             try { $w.Ps.Stop(); $w.Ps.Runspace.Close(); $w.Ps.Dispose() } catch {}
@@ -9295,7 +9738,7 @@ function Start-WindowsHeroGui {
         if ($doneActions['SteamAffinity']) {
             & $setBtnStyle $ctl.BtnSteamAffinity '#064E3B' '#34D399' '#A7F3D0'
             $ctl.TxtSteamTitle.Text = if ($isEs) { 'Steam Iniciado (Sin Core 0)' } else { 'Steam Launched (No Core 0)' }
-            $ctl.TxtSteamTitle.Foreground = $brushConv.ConvertFrom('#ECFDF5')
+            $ctl.TxtSteamTitle.Foreground = $brushConv.ConvertFrom($doneTileFg)
             $ctl.TxtSteamSub.Text = if ($isEs) { 'Afinidad aplicada y acceso directo guardado' } else { 'Affinity applied & Desktop shortcut saved' }
             $ctl.TxtSteamSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
             & $setChipStyle $ctl.ChipSteam $ctl.TxtSteamChip 'OK' '#059669' '#34D399' '#FFFFFF'
@@ -9311,7 +9754,7 @@ function Start-WindowsHeroGui {
         if ($doneActions['MatchMode']) {
             & $setBtnStyle $ctl.BtnMatchMode '#064E3B' '#34D399' '#A7F3D0'
             $ctl.TxtMatchTitle.Text = if ($isEs) { 'Modo Partida FPS Listo' } else { 'FPS Match Mode Ready' }
-            $ctl.TxtMatchTitle.Foreground = $brushConv.ConvertFrom('#ECFDF5')
+            $ctl.TxtMatchTitle.Foreground = $brushConv.ConvertFrom($doneTileFg)
             $ctl.TxtMatchSub.Text = if ($isEs) { 'RAM liberada y sensores en segundo plano cerrados' } else { 'Idle RAM trimmed & background pollers closed' }
             $ctl.TxtMatchSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
             & $setChipStyle $ctl.ChipMatch $ctl.TxtMatchChip 'OK' '#059669' '#34D399' '#FFFFFF'
@@ -9327,7 +9770,7 @@ function Start-WindowsHeroGui {
         if ($doneActions['CleanCaches']) {
             & $setBtnStyle $ctl.BtnCleanCaches '#064E3B' '#34D399' '#A7F3D0'
             $ctl.TxtCacheTitle.Text = if ($isEs) { 'Shaders Limpiados' } else { 'Shader Caches Cleaned' }
-            $ctl.TxtCacheTitle.Foreground = $brushConv.ConvertFrom('#ECFDF5')
+            $ctl.TxtCacheTitle.Foreground = $brushConv.ConvertFrom($doneTileFg)
             $ctl.TxtCacheSub.Text = if ($isEs) { 'Listo para reconstruir shaders limpios' } else { 'Ready for fresh stutter-free shader rebuild' }
             $ctl.TxtCacheSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
             & $setChipStyle $ctl.ChipCache $ctl.TxtCacheChip 'OK' '#059669' '#34D399' '#FFFFFF'
@@ -9343,7 +9786,7 @@ function Start-WindowsHeroGui {
         if ($doneActions['RevertGameVideo']) {
             & $setBtnStyle $ctl.BtnRevertGameVideo '#064E3B' '#34D399' '#A7F3D0'
             $ctl.TxtRevVidTitle.Text = if ($isEs) { & $u 'V\u00EDdeo CS2 / FPS Restaurado' } else { 'CS2 / FPS Video Restored' }
-            $ctl.TxtRevVidTitle.Foreground = $brushConv.ConvertFrom('#ECFDF5')
+            $ctl.TxtRevVidTitle.Foreground = $brushConv.ConvertFrom($doneTileFg)
             $ctl.TxtRevVidSub.Text = if ($isEs) { 'Win11, Red y GPU OC intactos' } else { 'Win11, Network & GPU OC kept intact' }
             $ctl.TxtRevVidSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
             & $setChipStyle $ctl.ChipRevVid $ctl.TxtRevVidChip 'OK' '#059669' '#34D399' '#FFFFFF'
@@ -9415,7 +9858,7 @@ function Start-WindowsHeroGui {
         )
         foreach ($t in $tabs) {
             if ($t.Id -eq $TabIndex) {
-                & $setBtnStyle $t.Btn '#1E1B4B' '#6366F1' '#FFFFFF'
+                & $setBtnStyle $t.Btn $activePillBg $activePillBd '#FFFFFF'
             } else {
                 & $setBtnStyle $t.Btn 'Transparent' 'Transparent' '#A1A1AA'
             }
@@ -9875,7 +10318,7 @@ function Start-WindowsHeroGui {
             $ctl.LblOcTitle.Foreground = $brushConv.ConvertFrom('#FB7185')
             $p = $g.OcProfile
             $ctl.TxtOcMatched.Text = if ($p) { $p.MatchedModel } else { $g.Name }
-            $ctl.TxtOcCurve.Text = if ($p) { "+$($p.CoreMHz) MHz GFX  |  +$($p.MemMHz) MHz VRAM  |  +$($p.PowerLimitDeltaPct)% PL" } else { 'Safe Stock-Voltage Radeon Tuning' }
+            $ctl.TxtOcCurve.Text = if ($p) { "+$($p.CoreMHz) MHz GFX  |  +$($p.MemMHz) MHz VRAM  |  +$($p.PowerLimitPct)% PL" } else { 'Safe Stock-Voltage Radeon Tuning' }
             $ctl.TxtOcCurve.Foreground = $brushConv.ConvertFrom('#FDA4AF')
             $ctl.TxtOcNote.Text = if ($g.AdlxAvailable) { 'Native amdadlx64.dll | Anti-Cheat Safe | Zero Afterburner' } else { 'Adrenalin Tuning Profile XML Export (Stock Voltage)' }
             $ctl.TxtAbStatus.Text = if ($p -and $p.Note) { $p.Note } else { 'Included in 1-Click Optimize' }
@@ -10021,7 +10464,7 @@ function Start-WindowsHeroGui {
         $ctl.BtnLangEs.Foreground = $brushConv.ConvertFrom($(if ($isEs) { '#FFFFFF' } else { '#71717A' }))
 
         if ($isEs) {
-            $win.Title = & $u 'WindowsHero v1.0 - Optimizador Universal Windows 11 Gaming, Lab de Red y BIOS/RAM'
+            $win.Title = & $u 'WindowsHero v1.1 - Suite All-in-One Windows 11 Gaming, Lab UDP y BIOS/RAM'
             $ctl.AdminBadgeText.Text      = if ($isAdmin) { 'MODO ADMIN' } else { 'SOLO LECTURA' }
             $ctl.LblSafeBadge.Text        = 'SEGURO VAC | FACEIT | VANGUARD | EAC'
             $ctl.TxtHeroTagline.Text      = 'Estudio Universal Windows 11 Gaming  |  CS2, Valorant, Apex, Fortnite y Todos los FPS'
@@ -10061,7 +10504,7 @@ function Start-WindowsHeroGui {
             $ctl.LblBiosTimingsHdr.Text   = 'TU VALOR ACTUAL VS OBJETIVO OPTIMO (MAYOR IMPACTO EN 1% LOWS)'
             $ctl.LblBiosLinksHdr.Text     = & $u 'GU\u00CDAS VERIFICADAS PARA TU PLATAFORMA'
         } else {
-            $win.Title = 'WindowsHero v1.0 - Universal Windows 11 Gaming Optimizer, Network Lab & BIOS/RAM Inspector'
+            $win.Title = 'WindowsHero v1.1 - All-in-One Windows 11 Gaming Optimizer, One-Way UDP Lab & BIOS/RAM Inspector'
             $ctl.AdminBadgeText.Text      = if ($isAdmin) { 'ADMIN MODE' } else { 'READ-ONLY' }
             $ctl.LblSafeBadge.Text        = 'VAC | FACEIT | VANGUARD | EAC'
             $ctl.TxtHeroTagline.Text      = 'Universal Windows 11 Gaming Studio  |  CS2, Valorant, Apex, Fortnite & All FPS'
@@ -10140,6 +10583,7 @@ function Start-WindowsHeroGui {
             [void]$g.ColumnDefinitions.Add($c0); [void]$g.ColumnDefinitions.Add($c1); [void]$g.ColumnDefinitions.Add($c2)
 
             $tagColors = switch ($srv.Tag) {
+                'UDP'      { @('#064E3B','#10B981','#34D399','UDP') }
                 'VALVE'    { @('#082F49','#38BDF8','#7DD3FC','CS2') }
                 'FACEIT'   { @('#431407','#FB923C','#FDBA74','FACEIT') }
                 'VALORANT' { @('#4C0519','#FB7185','#FDA4AF','VAL') }
@@ -10177,7 +10621,7 @@ function Start-WindowsHeroGui {
         $netState.ServerFilter = $FilterTag
         $mapBtns = @{ 'ALL' = $ctl.BtnFilterAll; 'VALVE' = $ctl.BtnFilterCs2; 'FACEIT' = $ctl.BtnFilterFaceit; 'VALORANT' = $ctl.BtnFilterVal }
         foreach ($kv in $mapBtns.GetEnumerator()) {
-            if ($kv.Key -eq $FilterTag) { & $setBtnStyle $kv.Value '#1E1B4B' '#6366F1' '#FFFFFF' }
+            if ($kv.Key -eq $FilterTag) { & $setBtnStyle $kv.Value $activePillBg $activePillBd '#FFFFFF' }
             else { & $setBtnStyle $kv.Value '#18181B' '#3F3F46' '#A1A1AA' }
         }
         & $rebuildRelayList
@@ -10209,27 +10653,27 @@ function Start-WindowsHeroGui {
     $ctl.BtnMapZoomIn.Add_Click({
         $netState.MapMode = 'REGION'
         $netState.MapZoomLevel = [Math]::Min(4.0, [double]$netState.MapZoomLevel * 1.35)
-        & $setBtnStyle $ctl.BtnMapRegion '#1E1B4B' '#6366F1' '#FFFFFF'
+        & $setBtnStyle $ctl.BtnMapRegion $activePillBg $activePillBd '#FFFFFF'
         & $setBtnStyle $ctl.BtnMapWorld '#18181B' '#3F3F46' '#A1A1AA'
         $netState.MapDirty = $true
     })
     $ctl.BtnMapZoomOut.Add_Click({
         $netState.MapMode = 'REGION'
         $netState.MapZoomLevel = [Math]::Max(0.45, [double]$netState.MapZoomLevel / 1.35)
-        & $setBtnStyle $ctl.BtnMapRegion '#1E1B4B' '#6366F1' '#FFFFFF'
+        & $setBtnStyle $ctl.BtnMapRegion $activePillBg $activePillBd '#FFFFFF'
         & $setBtnStyle $ctl.BtnMapWorld '#18181B' '#3F3F46' '#A1A1AA'
         $netState.MapDirty = $true
     })
     $ctl.BtnMapRegion.Add_Click({
         $netState.MapMode = 'REGION'
         $netState.MapZoomLevel = 1.0
-        & $setBtnStyle $ctl.BtnMapRegion '#1E1B4B' '#6366F1' '#FFFFFF'
+        & $setBtnStyle $ctl.BtnMapRegion $activePillBg $activePillBd '#FFFFFF'
         & $setBtnStyle $ctl.BtnMapWorld '#18181B' '#3F3F46' '#A1A1AA'
         $netState.MapDirty = $true
     })
     $ctl.BtnMapWorld.Add_Click({
         $netState.MapMode = 'WORLD'
-        & $setBtnStyle $ctl.BtnMapWorld '#1E1B4B' '#6366F1' '#FFFFFF'
+        & $setBtnStyle $ctl.BtnMapWorld $activePillBg $activePillBd '#FFFFFF'
         & $setBtnStyle $ctl.BtnMapRegion '#18181B' '#3F3F46' '#A1A1AA'
         $netState.MapDirty = $true
     })
@@ -10311,14 +10755,15 @@ function Start-WindowsHeroGui {
     })
 
     $ctl.BtnCustomize.Add_Click({
-        $cReader = New-Object System.Xml.XmlNodeReader ([xml]$script:CustomizeXaml)
+        $cXaml   = ConvertTo-ThemeXaml -Xaml $script:CustomizeXaml -IsLight $isLight
+        $cReader = New-Object System.Xml.XmlNodeReader ([xml]$cXaml)
         $dlg = [Windows.Markup.XamlReader]::Load($cReader)
-        Set-WindowDarkTitleBar -Window $dlg
+        Set-WindowThemeTitleBar -Window $dlg -IsLight $isLight
         $dlg.Owner = $win
 
         $shouldCore0 = if ($state.Snapshot -and $state.Snapshot.CpuTopology) { [bool]$state.Snapshot.CpuTopology.ShouldDefaultNoCore0 } else { Test-Is8Core16ThreadOrHigher }
         if ($script:UiLang -eq 'es') {
-            $dlg.Title = & $u 'Personalizar M\u00F3dulos en 1 Clic - WindowsHero v1.0'
+            $dlg.Title = & $u 'Personalizar M\u00F3dulos en 1 Clic - WindowsHero v1.1'
             $dlg.FindName('ModTitle').Text = & $u 'Personalizar M\u00F3dulos de Optimizaci\u00F3n (1 Clic)'
             $dlg.FindName('ModSub').Text   = if ($shouldCore0) {
                 & $u 'Los 15 m\u00F3dulos \u00F3ptimos est\u00E1n marcados por defecto; desmarca cualquiera que prefieras omitir.'
@@ -10687,9 +11132,14 @@ function Start-WindowsHeroGui {
 
         $jitVal = if ($null -ne $netState.UnloadedJitMs) { [double]$netState.UnloadedJitMs } elseif ($null -ne $netState.AvgJit) { [double]$netState.AvgJit } else { $null }
         $ctl.TxtNetJit.Text = if ($null -ne $jitVal) { "{0:F2} ms" -f $jitVal } else { '-- ms' }
-        $dlJitStr = if ($null -ne $netState.DlJitMs) { "{0:F1}ms" -f [double]$netState.DlJitMs } else { '--' }
-        $ulJitStr = if ($null -ne $netState.UlJitMs) { "{0:F1}ms" -f [double]$netState.UlJitMs } else { '--' }
-        $ctl.TxtNetJitSub.Text = "DL $dlJitStr  |  UL $ulJitStr"
+        $upCh = [char]0x2191; $dnCh = [char]0x2193
+        if ($null -ne $netState.UpOneWayJitMs -and $null -ne $netState.DnOneWayJitMs) {
+            $ctl.TxtNetJitSub.Text = ("{0} UL {1:F2}ms  |  {2} DL {3:F2}ms" -f $upCh, [double]$netState.UpOneWayJitMs, $dnCh, [double]$netState.DnOneWayJitMs)
+        } else {
+            $dlJitStr = if ($null -ne $netState.DlJitMs) { "{0:F1}ms" -f [double]$netState.DlJitMs } else { '--' }
+            $ulJitStr = if ($null -ne $netState.UlJitMs) { "{0:F1}ms" -f [double]$netState.UlJitMs } else { '--' }
+            $ctl.TxtNetJitSub.Text = "DL $dlJitStr  |  UL $ulJitStr"
+        }
 
         $lossP = [double]$netState.LossPct
         $recvP = [double]$netState.ReceivedPct
@@ -10731,17 +11181,6 @@ function Start-WindowsHeroGui {
         # Anonymized Route Meta & Verdict
         $ctl.TxtNetRouteMeta.Text = [string]$netState.RouteMetaText
         $ctl.TxtNetVerdict.Text   = [string]$netState.Verdict
-
-        # Packet Delivery Bottom Bar
-        $sentN = [int]$netState.Sent; $recvN = [Math]::Max(0, $sentN - [int]$netState.Lost)
-        $ctl.TxtNetPktBar.Text = ("Packet Delivery: Received {0:F1}% ({1}/{2})" -f $recvP, $recvN, $sentN)
-        if ($lossP -le 0.01) {
-            $ctl.BorderPktBar.Background = $brushConv.ConvertFrom('#064E3B'); $ctl.BorderPktBar.BorderBrush = $brushConv.ConvertFrom('#059669'); $ctl.TxtNetPktBar.Foreground = $brushConv.ConvertFrom('#34D399')
-        } elseif ($lossP -lt 1.0) {
-            $ctl.BorderPktBar.Background = $brushConv.ConvertFrom('#451A03'); $ctl.BorderPktBar.BorderBrush = $brushConv.ConvertFrom('#B45309'); $ctl.TxtNetPktBar.Foreground = $brushConv.ConvertFrom('#FBBF24')
-        } else {
-            $ctl.BorderPktBar.Background = $brushConv.ConvertFrom('#4C0519'); $ctl.BorderPktBar.BorderBrush = $brushConv.ConvertFrom('#E11D48'); $ctl.TxtNetPktBar.Foreground = $brushConv.ConvertFrom('#FB7185')
-        }
 
         # 1. Sparkline Canvases (redraw when dirty)
         if ($netState.SparkDirty -and $ctl.CanvasNetDlSpark.ActualWidth -gt 40) {
@@ -10804,6 +11243,9 @@ function Start-WindowsHeroGui {
         }
     })
 
+    & $switchMainTab 1
+    & $setRelayFilter 'ALL'
+    & $setBtnStyle $ctl.BtnMapRegion $activePillBg $activePillBd '#FFFFFF'
     & $applyUiLanguage $script:UiLang $false
     $ctl.TxtLog.AppendText("WindowsHero v$($script:Version) ready. Backups stored in: $($script:DataDir)`r`n")
     $timer.Start()
@@ -10864,7 +11306,14 @@ if ($Revert)     { Write-Host (Invoke-FactoryRevertAction); return }
 if ($TestNetEngine) {
     Write-Host "=== Testing WindowsHero v$($script:Version) Tab 2 Network & Bufferbloat Engine ===" -ForegroundColor Cyan
     $okEng = Initialize-NetSpeedEngine
-    Write-Host "  C# WindowsHeroSpeedEngine Compile : $okEng"
+    Write-Host "  C# WindowsHeroSpeedEngine + UdpProbe : $okEng"
+    $uPr = New-Object WindowsHeroUdpProbe('162.159.200.1', 900, 27017)
+    $uR = New-Object System.Collections.Generic.List[double]; $uU = New-Object System.Collections.Generic.List[double]; $uD = New-Object System.Collections.Generic.List[double]
+    1..2 | ForEach-Object { $null = $uPr.ProbeOnce(); Start-Sleep -Milliseconds 20 }
+    for ($i = 0; $i -lt 20; $i++) { $s = $uPr.ProbeOnce(); if ($s.Success) { $uR.Add($s.RttMs); $uU.Add($s.UpRawMs); $uD.Add($s.DnRawMs) }; Start-Sleep -Milliseconds 30 }
+    $uPr.Dispose()
+    $uOw = [WindowsHeroUdpProbe]::ComputeOneWay($uU.ToArray()); $dOw = [WindowsHeroUdpProbe]::ComputeOneWay($uD.ToArray())
+    Write-Host ("  Live One-Way UDP/123 (162.159.200.1): {0}/20 | UP Jit={1:F3}ms (P95={2:F2}ms) | DN Jit={3:F3}ms (P95={4:F2}ms)" -f $uR.Count, $uOw.AvgJit, $uOw.SpreadP95, $dOw.AvgJit, $dOw.SpreadP95)
     $km = [Math]::Round((Get-NetHaversineKm 52.37 4.90 50.11 8.68), 0)
     Write-Host "  Geo Haversine (AMS -> FRA)        : $km km (fiber floor ~$([Math]::Round(($km*2)/200,1)) ms)"
     $stSample = Get-NetLatencyStats -Values ([double[]]@(10.1,10.5,11.0,10.8,11.4,12.2,10.9,14.8,11.2,10.7))
@@ -10891,6 +11340,7 @@ if ($TestNetEngine) {
     return
 }
 
-# Default: Launch Visual Dark-Mode WPF Dashboard
+# Default: Launch Visual Auto-Themed (Dark / Pure Windows 11 Light) WPF Dashboard
+$script:LightThemeOverride = if ($LightTheme) { 'Light' } elseif ($DarkTheme) { 'Dark' } else { '' }
 Start-WindowsHeroGui
 #endregion
