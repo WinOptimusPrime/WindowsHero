@@ -9227,40 +9227,40 @@ function Test-WindowsLightTheme {
 }
 
 $script:LightThemeMap = @{
-    # Surfaces (Pure Windows 11 Mica / Fluent White)
-    '#09090B' = '#F3F3F3'
-    '#111116' = '#FFFFFF'
-    '#111114' = '#FFFFFF'
-    '#0A0A0E' = '#F8FAFC'
-    '#0A0A0D' = '#F8FAFC'
-    '#0D101B' = '#F8FAFC'
-    '#18181B' = '#F3F4F6'
-    '#181822' = '#E5E7EB'
-    '#14141A' = '#F1F5F9'
-    '#14141C' = '#F1F5F9'
-    '#13131B' = '#F1F5F9'
-    '#16161F' = '#E2E8F0'
-    '#191928' = '#E0E7FF'
-    '#1A1A22' = '#E5E7EB'
-    '#1F1F28' = '#E5E7EB'
-    '#1F1F2B' = '#E5E7EB'
-    '#1E1E28' = '#E5E7EB'
-    '#22222C' = '#E5E7EB'
-    '#27272A' = '#D4D4D8'
-    '#2B2B38' = '#CBD5E1'
-    '#2E2E3A' = '#CBD5E1'
-    '#3F3F46' = '#A1A1AA'
-    '#4B4B5E' = '#94A3B8'
-    '#52525B' = '#6B7280'
-    # Typography Inks (High-Contrast Fluent Dark Ink on Pure White)
-    '#F4F4F5' = '#111827'
-    '#F8FAFC' = '#111827'
-    '#E4E4E7' = '#374151'
-    '#D4D4D8' = '#374151'
-    '#A1A1AA' = '#52525B'
-    '#94A3B8' = '#52525B'
-    '#71717A' = '#6B7280'
-    '#64748B' = '#6B7280'
+    # Surfaces (Apple / Mac Anodized Silver & Satin Aluminum Light Mode)
+    '#09090B' = '#DDE1E7'
+    '#111116' = '#F2F4F7'
+    '#111114' = '#F2F4F7'
+    '#0A0A0E' = '#E8ECF1'
+    '#0A0A0D' = '#E8ECF1'
+    '#0D101B' = '#E8ECF1'
+    '#18181B' = '#E4E8EE'
+    '#181822' = '#D4DBE4'
+    '#14141A' = '#E6EAF0'
+    '#14141C' = '#E6EAF0'
+    '#13131B' = '#E2E7EE'
+    '#16161F' = '#D5DCE5'
+    '#191928' = '#DBE4F8'
+    '#1A1A22' = '#CFD6E0'
+    '#1F1F28' = '#CFD6E0'
+    '#1F1F2B' = '#CFD6E0'
+    '#1E1E28' = '#CFD6E0'
+    '#22222C' = '#CFD6E0'
+    '#27272A' = '#BCC4D0'
+    '#2B2B38' = '#B4BDCB'
+    '#2E2E3A' = '#B4BDCB'
+    '#3F3F46' = '#98A3B3'
+    '#4B4B5E' = '#8592A6'
+    '#52525B' = '#5B6778'
+    # Typography Inks (High-Contrast Slate Ink on Apple Silver)
+    '#F4F4F5' = '#0F172A'
+    '#F8FAFC' = '#0F172A'
+    '#E4E4E7' = '#334155'
+    '#D4D4D8' = '#334155'
+    '#A1A1AA' = '#475569'
+    '#94A3B8' = '#475569'
+    '#71717A' = '#5A6577'
+    '#64748B' = '#5A6577'
     # Semantic Indigo Tints & Accents
     '#1E1B4B' = '#E0E7FF'
     '#171632' = '#EEF2FF'
@@ -9362,7 +9362,7 @@ public static class WindowsHeroDwmTheme {
         if (hwnd == IntPtr.Zero) return;
         int dark = isLight ? 0 : 1;
         DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));
-        int capColor = isLight ? 0x00F3F3F3 : 0x000B0909; // BGR for Win11 Light #F3F3F3 vs Dark #09090B
+        int capColor = isLight ? 0x00E7E1DD : 0x000B0909; // BGR for Apple Silver Light #DDE1E7 vs Dark #09090B
         DwmSetWindowAttribute(hwnd, 35, ref capColor, sizeof(int));
     }
 }
