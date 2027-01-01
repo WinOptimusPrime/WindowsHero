@@ -7654,7 +7654,7 @@ $script:WpfXaml = @"
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="Padding" Value="11,4"/>
-            <Setter Property="Height" Value="42"/>
+            <Setter Property="MinHeight" Value="38"/>
         </Style>
         <Style x:Key="NavTabBtn" TargetType="Button" BasedOn="{StaticResource ActionBtn}">
             <Setter Property="Background" Value="Transparent"/>
@@ -7679,8 +7679,8 @@ $script:WpfXaml = @"
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- ROW 0: Persistent Top Hero Command Deck -->
-        <Border Grid.Row="0" x:Name="HeroCommandDeck" Style="{StaticResource Card}" Padding="16,10" Margin="0,0,0,0">
+        <!-- ROW 0: Persistent Top Studio Header Bar -->
+        <Border Grid.Row="0" Style="{StaticResource Card}" Padding="16,9" Margin="0,0,0,0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -7722,41 +7722,24 @@ $script:WpfXaml = @"
                     </StackPanel>
                 </StackPanel>
 
-                <!-- Right: 68x68 Circular Readiness Ring Gauge + Primary Action Cluster -->
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Grid Width="68" Height="68" VerticalAlignment="Center">
-                        <Ellipse Width="68" Height="68" Stroke="#1F1F28" StrokeThickness="6"/>
-                        <Path x:Name="ScoreArcPath" Width="68" Height="68" Stroke="#6366F1" StrokeThickness="6"
-                              StrokeStartLineCap="Round" StrokeEndLineCap="Round">
-                            <Path.Data>
-                                <PathGeometry>
-                                    <PathFigure StartPoint="34,3">
-                                        <ArcSegment x:Name="ScoreArcSeg" Size="31,31" SweepDirection="Clockwise" IsLargeArc="False" Point="34,3"/>
-                                    </PathFigure>
-                                </PathGeometry>
-                            </Path.Data>
-                        </Path>
-                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                            <TextBlock x:Name="TxtScore" Text="--%" FontSize="16.5" FontWeight="ExtraBold" Foreground="#818CF8" HorizontalAlignment="Center"/>
-                            <TextBlock x:Name="LblScoreTitle" Text="READY" FontSize="7.8" FontWeight="Bold" Foreground="#71717A" HorizontalAlignment="Center" Margin="0,-2,0,0"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <StackPanel VerticalAlignment="Center" Margin="14,0,0,0">
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                            <Button x:Name="BtnOptimizeAll" Content="1-Click Optimize Windows 11" Style="{StaticResource HeroBtn}"
-                                    MinWidth="226" Height="36" Margin="0,0,8,0"/>
-                            <Button x:Name="BtnCustomize" Content="Customize (15/15)" Style="{StaticResource ActionBtn}"
-                                    Height="36" Padding="11,0" Margin="0,0,8,0"
-                                    ToolTip="All 15 default optimal modules are enabled; click to customize."/>
-                            <Button x:Name="BtnRevertAll" Content="Factory Revert" Style="{StaticResource ActionBtn}"
-                                    Height="36" Padding="11,0" Foreground="#FBBF24" BorderBrush="#52401E"
-                                    ToolTip="Restores every Windows, service, task, hibernate, network &amp; GPU setting from baseline_backup.json"/>
-                        </StackPanel>
-                        <TextBlock x:Name="LblActionHint" Text="Native GPU Auto-OC  |  Locked Baseline Backup  |  100% Reversible"
-                                   Foreground="#71717A" FontSize="10" HorizontalAlignment="Right" Margin="0,4,0,0"/>
+                <!-- Right: 68x68 Circular Readiness Ring Gauge -->
+                <Grid Grid.Column="1" Width="68" Height="68" VerticalAlignment="Center">
+                    <Ellipse Width="68" Height="68" Stroke="#1F1F28" StrokeThickness="6"/>
+                    <Path x:Name="ScoreArcPath" Width="68" Height="68" Stroke="#6366F1" StrokeThickness="6"
+                          StrokeStartLineCap="Round" StrokeEndLineCap="Round">
+                        <Path.Data>
+                            <PathGeometry>
+                                <PathFigure StartPoint="34,3">
+                                    <ArcSegment x:Name="ScoreArcSeg" Size="31,31" SweepDirection="Clockwise" IsLargeArc="False" Point="34,3"/>
+                                </PathFigure>
+                            </PathGeometry>
+                        </Path.Data>
+                    </Path>
+                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                        <TextBlock x:Name="TxtScore" Text="--%" FontSize="16.5" FontWeight="ExtraBold" Foreground="#818CF8" HorizontalAlignment="Center"/>
+                        <TextBlock x:Name="LblScoreTitle" Text="READY" FontSize="7.8" FontWeight="Bold" Foreground="#71717A" HorizontalAlignment="Center" Margin="0,-2,0,0"/>
                     </StackPanel>
-                </StackPanel>
+                </Grid>
             </Grid>
         </Border>
 
@@ -7999,30 +7982,55 @@ $script:WpfXaml = @"
                         </Grid>
                     </Border>
 
-                    <!-- Right Column: Vendor-Exclusive GPU Auto-OC + Raycast Match-Day Tiles -->
+                    <!-- Right Column: Unified Optimize Action Hub (1-Click Optimize + GPU Auto-OC + Match-Day Tiles) -->
                     <Grid Grid.Column="2">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="10"/>
+                            <RowDefinition Height="8"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="8"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Vendor-Exclusive GPU Auto-OC / Tuning Panel -->
-                        <Border Grid.Row="0" x:Name="CardGpuOc" Style="{StaticResource Card}" BorderBrush="#1E3A2F">
+                        <!-- 1-Click Master Optimizer Command Card -->
+                        <Border Grid.Row="0" x:Name="HeroCommandDeck" Style="{StaticResource Card}" Padding="12,10">
                             <StackPanel>
-                                <DockPanel Margin="0,0,0,7">
-                                    <TextBlock x:Name="LblOcTitle" Text="GPU AUTO-OC" FontSize="10" FontWeight="Bold" Foreground="#34D399" VerticalAlignment="Center"/>
+                                <Button x:Name="BtnOptimizeAll" Content="1-Click Optimize Windows 11" Style="{StaticResource HeroBtn}"
+                                        Height="36" HorizontalAlignment="Stretch"/>
+                                <Grid Margin="0,7,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.25*"/>
+                                        <ColumnDefinition Width="8"/>
+                                        <ColumnDefinition Width="1*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="BtnCustomize" Grid.Column="0" Content="Customize (15/15)" Style="{StaticResource ActionBtn}"
+                                            Height="30" Padding="8,0" FontSize="11.2"
+                                            ToolTip="All 15 default optimal modules are enabled; click to customize."/>
+                                    <Button x:Name="BtnRevertAll" Grid.Column="2" Content="Factory Revert" Style="{StaticResource ActionBtn}"
+                                            Height="30" Padding="8,0" FontSize="11.2" Foreground="#FBBF24" BorderBrush="#52401E"
+                                            ToolTip="Restores every Windows, service, task, hibernate, network &amp; GPU setting from baseline_backup.json"/>
+                                </Grid>
+                                <TextBlock x:Name="LblActionHint" Text="Native GPU Auto-OC  |  Locked Baseline Backup  |  100% Reversible"
+                                           Foreground="#71717A" FontSize="9.5" HorizontalAlignment="Center" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Vendor-Exclusive GPU Auto-OC / Tuning Panel -->
+                        <Border Grid.Row="2" x:Name="CardGpuOc" Style="{StaticResource Card}" BorderBrush="#1E3A2F" Padding="12,9">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,5">
+                                    <TextBlock x:Name="LblOcTitle" Text="GPU AUTO-OC" FontSize="9.8" FontWeight="Bold" Foreground="#34D399" VerticalAlignment="Center"/>
                                     <Border x:Name="OcStatusBadge" Background="#18181B" BorderBrush="#27272A" BorderThickness="1" CornerRadius="5" Padding="7,1" HorizontalAlignment="Right">
-                                        <TextBlock x:Name="LblOcOnly" Text="CHECKING" FontSize="9.2" FontWeight="Bold" Foreground="#A1A1AA"/>
+                                        <TextBlock x:Name="LblOcOnly" Text="CHECKING" FontSize="8.8" FontWeight="Bold" Foreground="#A1A1AA"/>
                                     </Border>
                                 </DockPanel>
 
-                                <Border Background="#0A0A0E" BorderBrush="#27272A" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,0,9">
+                                <Border Background="#0A0A0E" BorderBrush="#27272A" BorderThickness="1" CornerRadius="8" Padding="9,5" Margin="0,0,0,7">
                                     <StackPanel>
-                                        <TextBlock x:Name="TxtOcMatched" Text="Detecting GPU..." FontSize="12.2" FontWeight="Bold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock x:Name="TxtOcCurve" Text="Safe Curve: --" FontSize="11.2" FontWeight="SemiBold" Foreground="#34D399" FontFamily="Consolas" Margin="0,3,0,2" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock x:Name="TxtOcNote" Text="Native driver tuning | Zero background polling" FontSize="10.2" Foreground="#A1A1AA" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock x:Name="TxtAbStatus" Text="Boot OC: Checking..." FontSize="9.8" Foreground="#71717A" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtOcMatched" Text="Detecting GPU..." FontSize="11.8" FontWeight="Bold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtOcCurve" Text="Safe Curve: --" FontSize="10.8" FontWeight="SemiBold" Foreground="#34D399" FontFamily="Consolas" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtOcNote" Text="Native driver tuning | Zero background polling" FontSize="9.8" Foreground="#A1A1AA" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtAbStatus" Text="Boot OC: Checking..." FontSize="9.4" Foreground="#71717A" Margin="0,1,0,0" TextTrimming="CharacterEllipsis"/>
                                     </StackPanel>
                                 </Border>
 
@@ -8032,24 +8040,24 @@ $script:WpfXaml = @"
                                         <ColumnDefinition Width="8"/>
                                         <ColumnDefinition Width="1*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Button x:Name="BtnSmartOc" Grid.Column="0" Content="Auto-OC GPU" Style="{StaticResource NvidiaBtn}" Height="34"/>
-                                    <Button x:Name="BtnRevertOc" Grid.Column="2" Content="Stock GPU" Style="{StaticResource ActionBtn}" Height="34" Foreground="#FBBF24" BorderBrush="#52401E"/>
+                                    <Button x:Name="BtnSmartOc" Grid.Column="0" Content="Auto-OC GPU" Style="{StaticResource NvidiaBtn}" Height="30" Padding="10,0" FontSize="11.5"/>
+                                    <Button x:Name="BtnRevertOc" Grid.Column="2" Content="Stock GPU" Style="{StaticResource ActionBtn}" Height="30" Padding="8,0" FontSize="11.5" Foreground="#FBBF24" BorderBrush="#52401E"/>
                                 </Grid>
                             </StackPanel>
                         </Border>
 
                         <!-- Match-Day Action Tiles -->
-                        <Border Grid.Row="2" Style="{StaticResource Card}">
+                        <Border Grid.Row="4" Style="{StaticResource Card}" Padding="12,9">
                             <Grid>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="*"/>
                                 </Grid.RowDefinitions>
 
-                                <TextBlock x:Name="LblMatchHdr" Grid.Row="0" Text="MATCH-DAY UTILITIES" FontSize="9.5" FontWeight="Bold" Foreground="#71717A" Margin="0,0,0,8"/>
+                                <TextBlock x:Name="LblMatchHdr" Grid.Row="0" Text="MATCH-DAY UTILITIES" FontSize="9.5" FontWeight="Bold" Foreground="#71717A" Margin="0,0,0,6"/>
 
                                 <UniformGrid Grid.Row="1" Columns="1" Rows="4">
-                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Background="#171632" BorderBrush="#4F46E5" Margin="0,0,0,7" VerticalAlignment="Stretch"
+                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Background="#171632" BorderBrush="#4F46E5" Margin="0,0,0,5" VerticalAlignment="Stretch"
                                             ToolTip="Cleanly restarts Steam without Core 0 so games inherit clean non-Core-0 affinity">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -8057,16 +8065,16 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtSteamTitle" Text="Launch Steam (No Core 0)" FontSize="11.5" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtSteamSub" Text="Frees Core 0 for OS/DPC &amp; Anti-Cheat" FontSize="9.8" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtSteamTitle" Text="Launch Steam (No Core 0)" FontSize="11.2" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtSteamSub" Text="Frees Core 0 for OS/DPC &amp; Anti-Cheat" FontSize="9.4" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipSteam" Grid.Column="1" Background="#1E1B4B" BorderBrush="#6366F1" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtSteamChip" Text="RUN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#C7D2FE"/>
+                                            <Border x:Name="ChipSteam" Grid.Column="1" Background="#1E1B4B" BorderBrush="#6366F1" BorderThickness="1" CornerRadius="5" Padding="7,1" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtSteamChip" Text="RUN" FontFamily="Consolas" FontSize="8.8" FontWeight="Bold" Foreground="#C7D2FE"/>
                                             </Border>
                                         </Grid>
                                     </Button>
 
-                                    <Button x:Name="BtnMatchMode" Style="{StaticResource TileBtn}" Margin="0,0,0,7" VerticalAlignment="Stretch"
+                                    <Button x:Name="BtnMatchMode" Style="{StaticResource TileBtn}" Margin="0,0,0,5" VerticalAlignment="Stretch"
                                             ToolTip="Closes heavy browsers &amp; sensor-polling tools and trims idle RAM while protecting games &amp; anti-cheats">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -8074,16 +8082,16 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtMatchTitle" Text="FPS Match Mode" FontSize="11.5" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtMatchSub" Text="Closes browsers &amp; sensors, frees idle RAM" FontSize="9.8" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtMatchTitle" Text="FPS Match Mode" FontSize="11.2" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtMatchSub" Text="Closes browsers &amp; sensors, frees idle RAM" FontSize="9.4" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipMatch" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtMatchChip" Text="RUN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#A1A1AA"/>
+                                            <Border x:Name="ChipMatch" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,1" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtMatchChip" Text="RUN" FontFamily="Consolas" FontSize="8.8" FontWeight="Bold" Foreground="#A1A1AA"/>
                                             </Border>
                                         </Grid>
                                     </Button>
 
-                                    <Button x:Name="BtnCleanCaches" Style="{StaticResource TileBtn}" Margin="0,0,0,7" VerticalAlignment="Stretch"
+                                    <Button x:Name="BtnCleanCaches" Style="{StaticResource TileBtn}" Margin="0,0,0,5" VerticalAlignment="Stretch"
                                             ToolTip="Safely clears DirectX, NVIDIA, AMD, Intel &amp; Steam game shader caches without touching game configs">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -8091,11 +8099,11 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtCacheTitle" Text="Clean All Shader Caches" FontSize="11.5" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtCacheSub" Text="Purges DirectX, NVIDIA/AMD/Intel &amp; Game Caches" FontSize="9.8" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtCacheTitle" Text="Clean All Shader Caches" FontSize="11.2" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtCacheSub" Text="Purges DirectX, NVIDIA/AMD/Intel &amp; Game Caches" FontSize="9.4" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipCache" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtCacheChip" Text="RUN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#A1A1AA"/>
+                                            <Border x:Name="ChipCache" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,1" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtCacheChip" Text="RUN" FontFamily="Consolas" FontSize="8.8" FontWeight="Bold" Foreground="#A1A1AA"/>
                                             </Border>
                                         </Grid>
                                     </Button>
@@ -8108,11 +8116,11 @@ $script:WpfXaml = @"
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtRevVidTitle" Text="Restore CS2 / FPS Video Config" FontSize="11.5" FontWeight="SemiBold" Foreground="#FDE68A" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtRevVidSub" Text="Reverts game video &amp; launch only (keeps Win11/Net)" FontSize="9.8" Foreground="#A1A1AA" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtRevVidTitle" Text="Restore CS2 / FPS Video Config" FontSize="11.2" FontWeight="SemiBold" Foreground="#FDE68A" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock x:Name="TxtRevVidSub" Text="Reverts game video &amp; launch only (keeps Win11/Net)" FontSize="9.4" Foreground="#A1A1AA" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipRevVid" Grid.Column="1" Background="#271E0B" BorderBrush="#785A28" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtRevVidChip" Text="UNDO" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#FBBF24"/>
+                                            <Border x:Name="ChipRevVid" Grid.Column="1" Background="#271E0B" BorderBrush="#785A28" BorderThickness="1" CornerRadius="5" Padding="7,1" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtRevVidChip" Text="UNDO" FontFamily="Consolas" FontSize="8.8" FontWeight="Bold" Foreground="#FBBF24"/>
                                             </Border>
                                         </Grid>
                                     </Button>
