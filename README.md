@@ -34,7 +34,7 @@ irm https://raw.githubusercontent.com/WinOptimusPrime/WindowsHero/main/WindowsHe
 
 3. Click **1-Click Optimize Windows 11** on the right (or click **Customize** first if you want to uncheck anything).
 
-> Before changing a single setting, WindowsHero creates a Windows Restore Point and locks a read-only backup of your original settings at `%USERPROFILE%\WindowsHero\baseline_backup.json`. You can click **Factory Revert** anytime to put everything back.
+> Before changing a single setting, WindowsHero creates a Windows Restore Point and locks a read-only backup of your original settings at `%USERPROFILE%\WindowsHero\baseline_backup.json`. You can click **Restore All** anytime to put everything back.
 
 ---
 
@@ -77,19 +77,25 @@ irm https://raw.githubusercontent.com/WinOptimusPrime/WindowsHero/main/WindowsHe
 No. If you already have a clean Windows install, OS tweaks mostly cut out background stutters and network jitter. If you have RGB software, overlays, default power/NIC settings, or stock GPU clocks, the improvement is much more noticeable. The single biggest 1% low FPS jump (`+10–25%`) comes from BIOS (EXPO/XMP, RAM sub-timings, and PBO/Boost), which Tab 3 walks you through for your exact hardware.
 
 **How do I undo everything?**
-Open WindowsHero and click **Factory Revert** — it restores your original registry, power plan, services, tasks, network settings, shortcuts, and GPU clocks from `baseline_backup.json`. If you only want your game graphics back, click **Restore CS2 / FPS Video Config** instead.
+Open WindowsHero and click **Restore All** — it restores your original registry, power plan, services, tasks, network settings, shortcuts, and GPU clocks from `baseline_backup.json`. If you only want your game graphics back, click **Restore CS2 / FPS Video Config** instead.
 
 **Can I read or run it locally instead of `irm | iex`?**
-Yes — the entire tool is a single file: [`WindowsHero.ps1`](WindowsHero.ps1). Download it, inspect it, and run `.\WindowsHero.ps1` in an Admin PowerShell window.
+Yes — the entire tool is a single file: [`WindowsHero.ps1`](WindowsHero.ps1). Download it, inspect it, and run it in an Admin PowerShell window:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\WindowsHero.ps1
+```
 
 **Can I force Light or Dark mode?**
-It picks up your Windows theme automatically on startup. If you run it locally, you can also pass `.\WindowsHero.ps1 -LightTheme` or `.\WindowsHero.ps1 -DarkTheme`.
+It picks up your Windows theme automatically on startup. If you run it locally, you can also pass `-LightTheme` or `-DarkTheme`:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\WindowsHero.ps1 -LightTheme
+```
 
 **CLI switches (headless):**
 ```powershell
-.\WindowsHero.ps1 -AuditOnly    # Print full hardware/OS audit in terminal
-.\WindowsHero.ps1 -ApplyAll     # Run 1-Click Optimize without GUI
-.\WindowsHero.ps1 -Revert       # Run Factory Revert without GUI
+powershell -ExecutionPolicy Bypass -File .\WindowsHero.ps1 -AuditOnly    # Print full hardware/OS audit in terminal
+powershell -ExecutionPolicy Bypass -File .\WindowsHero.ps1 -ApplyAll     # Run 1-Click Optimize without GUI
+powershell -ExecutionPolicy Bypass -File .\WindowsHero.ps1 -Revert       # Run Restore All without GUI
 ```
 
 ---
