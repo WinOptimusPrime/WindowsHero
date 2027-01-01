@@ -24,7 +24,7 @@
 
 .NOTES
     License: MIT
-    Compatibility: Windows 11 / Windows 10 (PowerShell 5.1 & PowerShell 7+)
+    Compatibility: Windows 11 / Windows 11 IoT Enterprise LTSC / Windows 10 (PowerShell 5.1 & PowerShell 7+)
     Anti-Cheat Safe: Preserves VBS, HVCI, Secure Boot, TPM 2.0, Defender RTP, VAC, FACEIT AC, Riot Vanguard, EAC, BattlEye.
 #>
 
@@ -1025,13 +1025,15 @@ function Get-IntelGpuAdvisoryProfile([string]$GpuName, [bool]$IsLaptop = $false)
 }
 
 function Initialize-AdlxApi {
-    if (-not [Environment]::Is64BitProcess) { return $false }
-    if (-not (Test-Path "$env:SystemRoot\System32\amdadlx64.dll")) { return $false }
-    if ('WindowsHeroAdlx' -as [type]) { return $true }
+    param([switch]$ReturnSource)
+    if (-not [Environment]::Is64BitProcess) { return $(if ($ReturnSource) { $null } else { $false }) }
+    if (-not (Test-Path "$env:SystemRoot\System32\amdadlx64.dll")) { return $(if ($ReturnSource) { $null } else { $false }) }
     $adlxCs = @'
 using System;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Security;
 
 [StructLayout(LayoutKind.Sequential)]
 public struct WindowsHeroAdlxRange {
@@ -1043,15 +1045,19 @@ public struct WindowsHeroAdlxRange {
 public static class WindowsHeroAdlx {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadLibraryW(string lpFileName);
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+    [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr hModule);
+    [DllImport("ole32.dll")] private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+    [DllImport("ole32.dll")] private static extern void CoUninitialize();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int QueryVer_t(out ulong ver);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Init_t(ulong ver, out IntPtr pSys);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Init2_t(ulong ver, out IntPtr pSys, out IntPtr pAdlMap);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Term_t();
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate long Release_t(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int Release_t(IntPtr self);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int QueryIfc_t(IntPtr self, [MarshalAs(UnmanagedType.LPWStr)] string iid, out IntPtr ppv);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetOutPtr_t(IntPtr self, out IntPtr pOut);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate uint Size_t(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate uint Uint0_t(IntPtr self);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int At_t(IntPtr self, uint idx, out IntPtr pItem);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetInt_t(IntPtr self, out int val);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetDouble_t(IntPtr self, out double val);
@@ -1088,92 +1094,163 @@ public static class WindowsHeroAdlx {
         return sn;
     }
 
-    private static IntPtr FindDiscreteGpu(IntPtr pSys) {
+    private static bool TryInitAdlx(IntPtr hMod, out IntPtr pSys, out Term_t termFn) {
+        pSys = IntPtr.Zero;
+        termFn = null;
+        IntPtr pQv = GetProcAddress(hMod, "ADLXQueryFullVersion");
+        IntPtr pTm = GetProcAddress(hMod, "ADLXTerminate");
+        if (pQv == IntPtr.Zero || pTm == IntPtr.Zero) return false;
+        var qv = (QueryVer_t)Marshal.GetDelegateForFunctionPointer(pQv, typeof(QueryVer_t));
+        termFn = (Term_t)Marshal.GetDelegateForFunctionPointer(pTm, typeof(Term_t));
+        ulong ver = 0;
+        if (qv(out ver) != 0) return false;
+
+        // Follow official ADLXHelper.c sequence: ADLXInitialize2 -> ADLXInitialize -> IncompatibleDriver fallbacks (supports LTSC/WHQL drivers)
+        IntPtr pIn2 = GetProcAddress(hMod, "ADLXInitialize2");
+        if (pIn2 != IntPtr.Zero) {
+            var init2 = (Init2_t)Marshal.GetDelegateForFunctionPointer(pIn2, typeof(Init2_t));
+            IntPtr pMap = IntPtr.Zero;
+            if (init2(ver, out pSys, out pMap) == 0 && pSys != IntPtr.Zero) return true;
+        }
+        IntPtr pIn = GetProcAddress(hMod, "ADLXInitialize");
+        if (pIn != IntPtr.Zero) {
+            var init = (Init_t)Marshal.GetDelegateForFunctionPointer(pIn, typeof(Init_t));
+            if (init(ver, out pSys) == 0 && pSys != IntPtr.Zero) return true;
+        }
+        IntPtr pIn2Ex = GetProcAddress(hMod, "ADLXInitializeWithIncompatibleDriver2");
+        if (pIn2Ex != IntPtr.Zero) {
+            var init2Ex = (Init2_t)Marshal.GetDelegateForFunctionPointer(pIn2Ex, typeof(Init2_t));
+            IntPtr pMap = IntPtr.Zero;
+            if (init2Ex(ver, out pSys, out pMap) == 0 && pSys != IntPtr.Zero) return true;
+        }
+        IntPtr pInEx = GetProcAddress(hMod, "ADLXInitializeWithIncompatibleDriver");
+        if (pInEx != IntPtr.Zero) {
+            var initEx = (Init_t)Marshal.GetDelegateForFunctionPointer(pInEx, typeof(Init_t));
+            if (initEx(ver, out pSys) == 0 && pSys != IntPtr.Zero) return true;
+        }
+        return false;
+    }
+
+    private static IntPtr FindTargetGpu(IntPtr pSys, bool discreteOnly) {
         var getGpus = VT<GetOutPtr_t>(pSys, 1);
         if (getGpus == null) return IntPtr.Zero;
         IntPtr pList = IntPtr.Zero;
         if (getGpus(pSys, out pList) != 0 || pList == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr pFallback = IntPtr.Zero;
         try {
-            var szFn = VT<Size_t>(pList, 3);
-            var atFn = VT<At_t>(pList, 11);
-            if (szFn == null || atFn == null) return IntPtr.Zero;
-            uint count = szFn(pList);
-            for (uint i = 0; i < count; i++) {
+            var begFn = VT<Uint0_t>(pList, 5);
+            var endFn = VT<Uint0_t>(pList, 6);
+            var atBase = VT<At_t>(pList, 7);
+            var atGpu  = VT<At_t>(pList, 11);
+            if (begFn == null || endFn == null || (atBase == null && atGpu == null)) return IntPtr.Zero;
+            uint beg = begFn(pList);
+            uint end = endFn(pList);
+            if (end < beg || (end - beg) > 16) return IntPtr.Zero;
+            for (uint i = beg; i < end; i++) {
                 IntPtr pGpu = IntPtr.Zero;
-                if (atFn(pList, i, out pGpu) == 0 && pGpu != IntPtr.Zero) {
+                if (atBase != null) {
+                    IntPtr pIfc = IntPtr.Zero;
+                    if (atBase(pList, i, out pIfc) == 0 && pIfc != IntPtr.Zero) {
+                        var qi = VT<QueryIfc_t>(pIfc, 2);
+                        if (qi != null) qi(pIfc, "IADLXGPU", out pGpu);
+                        SafeRelease(ref pIfc);
+                    }
+                }
+                if (pGpu == IntPtr.Zero && atGpu != null) {
+                    atGpu(pList, i, out pGpu);
+                }
+                if (pGpu != IntPtr.Zero) {
                     var typeFn = VT<GetInt_t>(pGpu, 5);
                     int gType = 0;
                     if (typeFn != null && typeFn(pGpu, out gType) == 0 && gType == 2) {
+                        SafeRelease(ref pFallback);
                         return pGpu;
                     }
-                    SafeRelease(ref pGpu);
+                    if (!discreteOnly && pFallback == IntPtr.Zero) {
+                        pFallback = pGpu;
+                    } else {
+                        SafeRelease(ref pGpu);
+                    }
                 }
             }
-            return IntPtr.Zero;
+            IntPtr ret = pFallback;
+            pFallback = IntPtr.Zero;
+            return ret;
         } finally {
+            SafeRelease(ref pFallback);
             SafeRelease(ref pList);
         }
     }
 
+    private static bool IsMetricSup(IntPtr pSup, int slot) {
+        if (pSup == IntPtr.Zero) return false;
+        var fn = VT<GetByte_t>(pSup, slot);
+        byte ok = 0;
+        return (fn != null && fn(pSup, out ok) == 0 && ok != 0);
+    }
+
+    [HandleProcessCorruptedStateExceptions]
+    [SecurityCritical]
     public static string QueryMetrics() {
-        string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\amdadlx64.dll");
-        IntPtr hMod = LoadLibraryW(dllPath);
-        if (hMod == IntPtr.Zero) return "NO_ADLX";
-        IntPtr pQv = GetProcAddress(hMod, "ADLXQueryFullVersion");
-        IntPtr pIn = GetProcAddress(hMod, "ADLXInitialize");
-        IntPtr pTm = GetProcAddress(hMod, "ADLXTerminate");
-        if (pQv == IntPtr.Zero || pIn == IntPtr.Zero || pTm == IntPtr.Zero) return "NO_EXPORTS";
-        var qv = (QueryVer_t)Marshal.GetDelegateForFunctionPointer(pQv, typeof(QueryVer_t));
-        var init = (Init_t)Marshal.GetDelegateForFunctionPointer(pIn, typeof(Init_t));
-        var term = (Term_t)Marshal.GetDelegateForFunctionPointer(pTm, typeof(Term_t));
-        ulong ver = 0;
-        if (qv(out ver) != 0) return "VER_FAIL";
-        IntPtr pSys = IntPtr.Zero;
-        if (init(ver, out pSys) != 0 || pSys == IntPtr.Zero) return "INIT_FAIL";
-        IntPtr pGpu = IntPtr.Zero, pPerf = IntPtr.Zero, pMet = IntPtr.Zero;
+        int coHr = CoInitializeEx(IntPtr.Zero, 0);
+        IntPtr hMod = IntPtr.Zero;
+        Term_t term = null;
+        bool inited = false;
+        IntPtr pGpu = IntPtr.Zero, pPerf = IntPtr.Zero, pSup = IntPtr.Zero, pMet = IntPtr.Zero;
         try {
-            pGpu = FindDiscreteGpu(pSys);
-            if (pGpu == IntPtr.Zero) return "NO_DISCRETE";
+            string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\amdadlx64.dll");
+            hMod = LoadLibraryW(dllPath);
+            if (hMod == IntPtr.Zero) return "NO_ADLX";
+            IntPtr pSys;
+            if (!TryInitAdlx(hMod, out pSys, out term)) return "INIT_FAIL";
+            inited = true;
+
+            pGpu = FindTargetGpu(pSys, false);
+            if (pGpu == IntPtr.Zero) return "NO_GPU";
             var getPerf = VT<GetOutPtr_t>(pSys, 9);
             if (getPerf == null || getPerf(pSys, out pPerf) != 0 || pPerf == IntPtr.Zero) return "NO_PERF";
+            var getSup = VT<GpuOutPtr_t>(pPerf, 21);
+            if (getSup != null) getSup(pPerf, pGpu, out pSup);
             var getCur = VT<GpuOutPtr_t>(pPerf, 18);
             if (getCur == null || getCur(pPerf, pGpu, out pMet) != 0 || pMet == IntPtr.Zero) return "NO_METRICS";
+
             double usage = 0, temp = 0, power = 0; int coreClk = 0, vramClk = 0;
-            var fU = VT<GetDouble_t>(pMet, 4); if (fU != null) fU(pMet, out usage);
-            var fC = VT<GetInt_t>(pMet, 5);    if (fC != null) fC(pMet, out coreClk);
-            var fV = VT<GetInt_t>(pMet, 6);    if (fV != null) fV(pMet, out vramClk);
-            var fT = VT<GetDouble_t>(pMet, 7); if (fT != null) fT(pMet, out temp);
-            var fP = VT<GetDouble_t>(pMet, 9); if (fP != null) fP(pMet, out power);
+            if (pSup == IntPtr.Zero || IsMetricSup(pSup, 3)) { var fU = VT<GetDouble_t>(pMet, 4); if (fU != null) fU(pMet, out usage); }
+            if (pSup == IntPtr.Zero || IsMetricSup(pSup, 4)) { var fC = VT<GetInt_t>(pMet, 5);    if (fC != null) fC(pMet, out coreClk); }
+            if (pSup == IntPtr.Zero || IsMetricSup(pSup, 5)) { var fV = VT<GetInt_t>(pMet, 6);    if (fV != null) fV(pMet, out vramClk); }
+            if (pSup == IntPtr.Zero || IsMetricSup(pSup, 6)) { var fT = VT<GetDouble_t>(pMet, 7); if (fT != null) fT(pMet, out temp); }
+            if (pSup == IntPtr.Zero || IsMetricSup(pSup, 8)) { var fP = VT<GetDouble_t>(pMet, 9); if (fP != null) fP(pMet, out power); }
             return string.Format(CultureInfo.InvariantCulture, "OK|{0}|{1}|{2:0}|{3:0}|{4:0.0}", coreClk, vramClk, temp, usage, power);
         } catch {
             return "ERR";
         } finally {
-            SafeRelease(ref pMet); SafeRelease(ref pPerf); SafeRelease(ref pGpu);
-            try { term(); } catch {}
+            SafeRelease(ref pMet); SafeRelease(ref pSup); SafeRelease(ref pPerf); SafeRelease(ref pGpu);
+            if (inited && term != null) { try { term(); } catch {} }
+            if (hMod != IntPtr.Zero) { try { FreeLibrary(hMod); } catch {} }
+            if (coHr == 0 || coHr == 1) { try { CoUninitialize(); } catch {} }
         }
     }
 
+    [HandleProcessCorruptedStateExceptions]
+    [SecurityCritical]
     public static string ApplyTuning(int coreDeltaMhz, int vramDeltaMhz, int fastTiming, int plPctDelta, bool resetFactory) {
-        string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\amdadlx64.dll");
-        IntPtr hMod = LoadLibraryW(dllPath);
-        if (hMod == IntPtr.Zero) return "NO_ADLX";
-        IntPtr pQv = GetProcAddress(hMod, "ADLXQueryFullVersion");
-        IntPtr pIn = GetProcAddress(hMod, "ADLXInitialize");
-        IntPtr pTm = GetProcAddress(hMod, "ADLXTerminate");
-        if (pQv == IntPtr.Zero || pIn == IntPtr.Zero || pTm == IntPtr.Zero) return "NO_EXPORTS";
-        var qv = (QueryVer_t)Marshal.GetDelegateForFunctionPointer(pQv, typeof(QueryVer_t));
-        var init = (Init_t)Marshal.GetDelegateForFunctionPointer(pIn, typeof(Init_t));
-        var term = (Term_t)Marshal.GetDelegateForFunctionPointer(pTm, typeof(Term_t));
-        ulong ver = 0;
-        if (qv(out ver) != 0) return "VER_FAIL";
-        IntPtr pSys = IntPtr.Zero;
-        if (init(ver, out pSys) != 0 || pSys == IntPtr.Zero) return "INIT_FAIL";
+        int coHr = CoInitializeEx(IntPtr.Zero, 0);
+        IntPtr hMod = IntPtr.Zero;
+        Term_t term = null;
+        bool inited = false;
         IntPtr pGpu = IntPtr.Zero, pTun = IntPtr.Zero;
         IntPtr pPwrRaw = IntPtr.Zero, pPwr = IntPtr.Zero;
         IntPtr pVramRaw = IntPtr.Zero, pVram = IntPtr.Zero;
         IntPtr pGfxRaw = IntPtr.Zero, pGfx = IntPtr.Zero;
         try {
-            pGpu = FindDiscreteGpu(pSys);
+            string dllPath = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\amdadlx64.dll");
+            hMod = LoadLibraryW(dllPath);
+            if (hMod == IntPtr.Zero) return "NO_ADLX";
+            IntPtr pSys;
+            if (!TryInitAdlx(hMod, out pSys, out term)) return "INIT_FAIL";
+            inited = true;
+
+            pGpu = FindTargetGpu(pSys, true);
             if (pGpu == IntPtr.Zero) return "NO_DISCRETE";
             var getTun = VT<GetOutPtr_t>(pSys, 8);
             if (getTun == null || getTun(pSys, out pTun) != 0 || pTun == IntPtr.Zero) return "NO_TUNING";
@@ -1260,18 +1337,81 @@ public static class WindowsHeroAdlx {
             SafeRelease(ref pVram); SafeRelease(ref pVramRaw);
             SafeRelease(ref pPwr); SafeRelease(ref pPwrRaw);
             SafeRelease(ref pTun); SafeRelease(ref pGpu);
-            try { term(); } catch {}
+            if (inited && term != null) { try { term(); } catch {} }
+            if (hMod != IntPtr.Zero) { try { FreeLibrary(hMod); } catch {} }
+            if (coHr == 0 || coHr == 1) { try { CoUninitialize(); } catch {} }
         }
     }
 }
 '@
-    try { Add-Type -TypeDefinition $adlxCs -Language CSharp -ErrorAction Stop; return $true } catch { return $false }
+    if ($ReturnSource) { return $adlxCs }
+    return $true
+}
+
+function Invoke-AdlxOutOfProcess {
+    param(
+        [ValidateSet('Query','Apply')][string]$Mode,
+        [int]$CoreDeltaMHz = 0,
+        [int]$VramDeltaMHz = 0,
+        [int]$FastTiming = 0,
+        [int]$PowerLimitPct = 0,
+        [bool]$ResetToFactory = $false,
+        [int]$TimeoutMs = 4500
+    )
+    $cs = Initialize-AdlxApi -ReturnSource
+    if (-not $cs) { return 'NO_ADLX' }
+    $csB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($cs))
+    $callLine = if ($Mode -eq 'Query') {
+        '[WindowsHeroAdlx]::QueryMetrics()'
+    } else {
+        $rst = if ($ResetToFactory) { '$true' } else { '$false' }
+        "[WindowsHeroAdlx]::ApplyTuning($CoreDeltaMHz,$VramDeltaMHz,$FastTiming,$PowerLimitPct,$rst)"
+    }
+    $childScript = "`$ErrorActionPreference='SilentlyContinue'; `$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$csB64')); Add-Type -TypeDefinition `$c -Language CSharp -ErrorAction Stop; Write-Output ($callLine)"
+    $encCmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path $psExe)) { $psExe = 'powershell.exe' }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encCmd"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = $null
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if (-not $proc) { return 'SPAWN_FAIL' }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch {}
+            return 'TIMEOUT'
+        }
+        $stdout = if ($outTask.Wait(500)) { [string]$outTask.Result } else { '' }
+        if ($proc.ExitCode -ne 0) { return "CRASH_$($proc.ExitCode)" }
+        $line = ($stdout -split "`r?`n" | Where-Object { $_ -and $_.Trim() } | Select-Object -Last 1)
+        if ($line) { return $line.Trim() }
+        return 'EMPTY'
+    } catch {
+        return 'SPAWN_ERR'
+    } finally {
+        if ($proc) { try { $proc.Dispose() } catch {} }
+    }
 }
 
 function Invoke-QueryAdlxMetrics {
+    if ($script:AdlxBlocked) { return $null }
     if (-not (Initialize-AdlxApi)) { return $null }
     try {
-        $raw = [WindowsHeroAdlx]::QueryMetrics()
+        # Run ADLX in an isolated child process so any native amdadlx64.dll 0xC0000005 (LTSC / Driver-Only / mismatched driver) can NEVER crash WindowsHero!
+        $raw = Invoke-AdlxOutOfProcess -Mode 'Query' -TimeoutMs 4500
+        if ($raw -like 'CRASH_*' -or $raw -eq 'TIMEOUT' -or $raw -eq 'INIT_FAIL') {
+            $script:AdlxBlocked = $true
+            return $null
+        }
         if ($raw -like 'OK|*') {
             $p = $raw -split '\|'
             if ($p.Count -ge 6) {
@@ -1286,9 +1426,14 @@ function Invoke-QueryAdlxMetrics {
 
 function Invoke-ApplyAdlxGpuOc {
     param([int]$CoreDeltaMHz = 75, [int]$VramDeltaMHz = 75, [int]$FastTiming = 0, [int]$PowerLimitPct = 10, [switch]$ResetToFactory)
+    if ($script:AdlxBlocked) { return [PSCustomObject]@{ Success = $false; Raw = 'ADLX_UNAVAILABLE' } }
     if (-not (Initialize-AdlxApi)) { return [PSCustomObject]@{ Success = $false; Raw = 'NO_ADLX' } }
     try {
-        $raw = [WindowsHeroAdlx]::ApplyTuning($CoreDeltaMHz, $VramDeltaMHz, $FastTiming, $PowerLimitPct, [bool]$ResetToFactory)
+        $raw = Invoke-AdlxOutOfProcess -Mode 'Apply' -CoreDeltaMHz $CoreDeltaMHz -VramDeltaMHz $VramDeltaMHz -FastTiming $FastTiming -PowerLimitPct $PowerLimitPct -ResetToFactory ([bool]$ResetToFactory) -TimeoutMs 6000
+        if ($raw -like 'CRASH_*' -or $raw -eq 'TIMEOUT') {
+            $script:AdlxBlocked = $true
+            return [PSCustomObject]@{ Success = $false; Raw = $raw }
+        }
         if ($raw -like 'OK|*') {
             $p = $raw -split '\|'
             return [PSCustomObject]@{
@@ -1345,11 +1490,7 @@ function Get-GpuInfo {
 
         if ($vendor -eq 'AMD') {
             $ocProf = Get-AmdSmartOcProfile -GpuName $gName -IsLaptop $isLap
-            $adlxAvail = ([Environment]::Is64BitProcess -and (Test-Path "$env:SystemRoot\System32\amdadlx64.dll"))
-            if ($null -ne $ocProf) {
-                $supportsOc = $true
-                $ocEngine = if ($adlxAvail) { 'ADLX' } else { 'AdrenalinXML' }
-            }
+            $adlxAvail = ([Environment]::Is64BitProcess -and (Test-Path "$env:SystemRoot\System32\amdadlx64.dll") -and -not $script:AdlxBlocked)
             if ($adlxAvail) {
                 $am = Invoke-QueryAdlxMetrics
                 if ($am) {
@@ -1358,7 +1499,21 @@ function Get-GpuInfo {
                     if ($am.VramNum -gt 0) { $curMem = "$($am.VramNum) MHz" }
                     if ($am.TempNum -gt 0) { $tempC = "$($am.TempNum) C" }
                     if ($am.PowerW -gt 0)  { $plW   = "$($am.PowerW) W" }
+                } else {
+                    if ($script:AdlxBlocked) { $adlxAvail = $false }
+                    # Fallback live 3D GPU load via standard Windows CIM counters (works on LTSC / Driver-Only / Minimal installs)
+                    try {
+                        $eng = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'engtype_3D' })
+                        if ($eng.Count -gt 0) {
+                            $sumU = ($eng | Measure-Object -Property UtilizationPercentage -Sum).Sum
+                            $utilPct = [int][Math]::Min(100, [Math]::Round([double]$sumU))
+                        }
+                    } catch {}
                 }
+            }
+            if ($null -ne $ocProf) {
+                $supportsOc = $true
+                $ocEngine = if ($adlxAvail) { 'ADLX' } else { 'AdrenalinXML' }
             }
         } elseif ($vendor -eq 'Intel') {
             $ocProf = Get-IntelGpuAdvisoryProfile -GpuName $gName -IsLaptop $isLap
@@ -2340,7 +2495,7 @@ function Get-SystemAuditSnapshot {
     # Anti-cheat & security
     $dg = Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue
     $vbsOn = ($dg -and $dg.VirtualizationBasedSecurityStatus -eq 2)
-    $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+    $mp = try { Get-MpComputerStatus -ErrorAction SilentlyContinue } catch { $null }
     $defOn = ($mp -and $mp.RealTimeProtectionEnabled)
     $faceit = ($svcMap.ContainsKey('FACEITService') -or $svcMap.ContainsKey('FACEIT'))
     $amdVcacheOk = (-not $isDualCcdX3D -or ($svcMap.ContainsKey('amd3dvcacheSvc') -and $svcMap['amd3dvcacheSvc'] -eq 'Auto' -and $svcStateMap['amd3dvcacheSvc'] -eq 'Running'))
@@ -3907,21 +4062,28 @@ public static class WindowsHeroMouseApi {
             'Microsoft.Messaging','Microsoft.OneConnect','Microsoft.Print3D','Microsoft.Wallet'
         )
         $removedApps = 0
+        $provList = try { @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue) } catch { @() }
         foreach ($pkg in $safeBloat) {
-            $apx = Get-AppxPackage -Name $pkg -ErrorAction SilentlyContinue
-            if ($apx) {
-                $apx | Remove-AppxPackage -ErrorAction SilentlyContinue
-                $removedApps++
-            }
-            $prov = Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq $pkg }
-            if ($prov) {
-                $prov | Remove-AppxProvisionedPackage -AllUsers -Online -ErrorAction SilentlyContinue | Out-Null
-            }
+            try {
+                $apx = Get-AppxPackage -Name $pkg -ErrorAction SilentlyContinue
+                if ($apx) {
+                    $apx | Remove-AppxPackage -ErrorAction SilentlyContinue
+                    $removedApps++
+                }
+            } catch {}
+            try {
+                $prov = $provList | Where-Object { $_.DisplayName -eq $pkg }
+                if ($prov) {
+                    $prov | Remove-AppxProvisionedPackage -AllUsers -Online -ErrorAction SilentlyContinue | Out-Null
+                }
+            } catch {}
         }
-        $recall = Get-WindowsOptionalFeature -Online -FeatureName 'Recall' -ErrorAction SilentlyContinue
-        if ($recall -and $recall.State -notin @('Disabled','DisabledWithPayloadRemoved')) {
-            Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart -ErrorAction SilentlyContinue | Out-Null
-        }
+        try {
+            $recall = Get-WindowsOptionalFeature -Online -FeatureName 'Recall' -ErrorAction SilentlyContinue
+            if ($recall -and $recall.State -notin @('Disabled','DisabledWithPayloadRemoved')) {
+                Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart -ErrorAction SilentlyContinue | Out-Null
+            }
+        } catch {}
         Write-AppLog "[OK] Safe debloat cleaned $removedApps non-essential bloat apps & ensured Windows Recall is off." $LogQueue
     } else {
         Write-AppLog "[SKIP] Safe Bloatware & Recall Cleanup (unchecked)." $LogQueue
@@ -4010,7 +4172,7 @@ public static class WindowsHeroMouseApi {
                 if ($dt.AddedDefenderProcesses) { $addedProcs += @($dt.AddedDefenderProcesses) }
             } catch {}
         }
-        $curPref = Get-MpPreference -ErrorAction SilentlyContinue
+        $curPref = try { Get-MpPreference -ErrorAction SilentlyContinue } catch { $null }
         $defPaths = @()
         if ($cs2.Cs2Dir -and (Test-Path $cs2.Cs2Dir)) { $defPaths += $cs2.Cs2Dir }
         foreach ($dg in $snap.DetectedGames) {
@@ -7608,12 +7770,7 @@ $script:WpfXaml = @"
             <Border Grid.Column="0" Background="#111116" BorderBrush="#27272A" BorderThickness="1" CornerRadius="10" Padding="3">
                 <StackPanel Orientation="Horizontal">
                     <Button x:Name="BtnMainTab1" Style="{StaticResource NavTabBtn}" Background="#1E1B4B" BorderBrush="#6366F1" Foreground="#FFFFFF" Margin="0,0,4,0">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock x:Name="TxtNavTab1" Text="1-Click Optimize" VerticalAlignment="Center"/>
-                            <Border x:Name="BadgeNavTab1" Background="#0A0A0E" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="5,0.5" Margin="7,0,0,0" VerticalAlignment="Center">
-                                <TextBlock x:Name="TxtBadgeNavTab1" Text="--%" FontFamily="Consolas" FontSize="9.2" FontWeight="Bold" Foreground="#A1A1AA"/>
-                            </Border>
-                        </StackPanel>
+                        <TextBlock x:Name="TxtNavTab1" Text="System &amp; Games" VerticalAlignment="Center"/>
                     </Button>
                     <Button x:Name="BtnMainTab2" Style="{StaticResource NavTabBtn}" Margin="0,0,4,0">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -7865,7 +8022,7 @@ $script:WpfXaml = @"
                                         <TextBlock x:Name="TxtOcMatched" Text="Detecting GPU..." FontSize="12.2" FontWeight="Bold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
                                         <TextBlock x:Name="TxtOcCurve" Text="Safe Curve: --" FontSize="11.2" FontWeight="SemiBold" Foreground="#34D399" FontFamily="Consolas" Margin="0,3,0,2" TextTrimming="CharacterEllipsis"/>
                                         <TextBlock x:Name="TxtOcNote" Text="Native driver tuning | Zero background polling" FontSize="10.2" Foreground="#A1A1AA" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock x:Name="TxtAbStatus" Text="Included in 1-Click Optimize" FontSize="9.8" Foreground="#71717A" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock x:Name="TxtAbStatus" Text="Boot OC: Checking..." FontSize="9.8" Foreground="#71717A" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                                     </StackPanel>
                                 </Border>
 
@@ -7881,19 +8038,18 @@ $script:WpfXaml = @"
                             </StackPanel>
                         </Border>
 
-                        <!-- Match-Day Action Tiles + Live Hygiene Footer Well -->
+                        <!-- Match-Day Action Tiles -->
                         <Border Grid.Row="2" Style="{StaticResource Card}">
                             <Grid>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="*"/>
-                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
 
                                 <TextBlock x:Name="LblMatchHdr" Grid.Row="0" Text="MATCH-DAY UTILITIES" FontSize="9.5" FontWeight="Bold" Foreground="#71717A" Margin="0,0,0,8"/>
 
-                                <StackPanel Grid.Row="1" VerticalAlignment="Top">
-                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Background="#171632" BorderBrush="#4F46E5" Margin="0,0,0,5"
+                                <UniformGrid Grid.Row="1" Columns="1" Rows="4">
+                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Background="#171632" BorderBrush="#4F46E5" Margin="0,0,0,7" VerticalAlignment="Stretch"
                                             ToolTip="Cleanly restarts Steam without Core 0 so games inherit clean non-Core-0 affinity">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -7910,7 +8066,7 @@ $script:WpfXaml = @"
                                         </Grid>
                                     </Button>
 
-                                    <Button x:Name="BtnMatchMode" Style="{StaticResource TileBtn}" Margin="0,0,0,5"
+                                    <Button x:Name="BtnMatchMode" Style="{StaticResource TileBtn}" Margin="0,0,0,7" VerticalAlignment="Stretch"
                                             ToolTip="Closes heavy browsers &amp; sensor-polling tools and trims idle RAM while protecting games &amp; anti-cheats">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -7927,7 +8083,7 @@ $script:WpfXaml = @"
                                         </Grid>
                                     </Button>
 
-                                    <Button x:Name="BtnCleanCaches" Style="{StaticResource TileBtn}" Margin="0,0,0,5"
+                                    <Button x:Name="BtnCleanCaches" Style="{StaticResource TileBtn}" Margin="0,0,0,7" VerticalAlignment="Stretch"
                                             ToolTip="Safely clears DirectX, NVIDIA, AMD, Intel &amp; Steam game shader caches without touching game configs">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -7944,7 +8100,7 @@ $script:WpfXaml = @"
                                         </Grid>
                                     </Button>
 
-                                    <Button x:Name="BtnRevertGameVideo" Style="{StaticResource TileBtn}" BorderBrush="#52401E" Margin="0,0,0,5"
+                                    <Button x:Name="BtnRevertGameVideo" Style="{StaticResource TileBtn}" BorderBrush="#52401E" VerticalAlignment="Stretch"
                                             ToolTip="Restores ONLY your original CS2 / FPS video, launch options, per-game GPU/DPI &amp; DRS settings while keeping all Windows 11, Network &amp; GPU OC optimizations intact">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -7960,41 +8116,7 @@ $script:WpfXaml = @"
                                             </Border>
                                         </Grid>
                                     </Button>
-
-                                    <Button x:Name="BtnJumpNetLab" Style="{StaticResource TileBtn}" Background="#082436" BorderBrush="#0284C7"
-                                            ToolTip="Opens built-in Tab 2 Network &amp; Bufferbloat Lab with live sparklines, box-plots &amp; regional server route map">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                <TextBlock x:Name="TxtNetTileTitle" Text="Network &amp; Bufferbloat Lab" FontSize="11.5" FontWeight="SemiBold" Foreground="#E0F2FE" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtNetTileSub" Text="Live sparklines, box-plots &amp; CS2/Valorant/FACEIT map" FontSize="9.8" Foreground="#7DD3FC" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-                                            </StackPanel>
-                                            <Border x:Name="ChipNetTile" Grid.Column="1" Background="#0C4A6E" BorderBrush="#38BDF8" BorderThickness="1" CornerRadius="5" Padding="7,1.5" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtNetTileChip" Text="OPEN" FontFamily="Consolas" FontSize="9" FontWeight="Bold" Foreground="#BAE6FD"/>
-                                            </Border>
-                                        </Grid>
-                                    </Button>
-                                </StackPanel>
-
-                                <Border Grid.Row="2" Background="#0A0A0E" BorderBrush="#27272A" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,8,0,0">
-                                    <Grid>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto"/>
-                                            <RowDefinition Height="Auto"/>
-                                        </Grid.RowDefinitions>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="*"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock x:Name="TxtHygieneSvc" Grid.Row="0" Grid.Column="0" Text="Services: --/--" FontFamily="Consolas" FontSize="10" Foreground="#A1A1AA"/>
-                                        <TextBlock x:Name="TxtHygieneTask" Grid.Row="0" Grid.Column="1" Text="Tasks Off: --/--" FontFamily="Consolas" FontSize="10" Foreground="#A1A1AA" HorizontalAlignment="Right"/>
-                                        <TextBlock x:Name="TxtHygieneHib" Grid.Row="1" Grid.Column="0" Text="Hibernate: --" FontFamily="Consolas" FontSize="10" Foreground="#71717A" Margin="0,3,0,0"/>
-                                        <TextBlock x:Name="TxtHygienePrn" Grid.Row="1" Grid.Column="1" Text="Printer: --" FontFamily="Consolas" FontSize="10" Foreground="#71717A" HorizontalAlignment="Right" Margin="0,3,0,0"/>
-                                    </Grid>
-                                </Border>
+                                </UniformGrid>
                             </Grid>
                         </Border>
                     </Grid>
@@ -8822,7 +8944,7 @@ function Start-WindowsHeroGui {
         # Top Command Deck + 3-Tab Nav
         'HeroCommandDeck','AdminBadge','AdminBadgeText','LblSafeBadge','BtnLangEn','BtnLangEs','TxtHeroTagline',
         'ScoreArcPath','TxtScore','LblScoreTitle','BtnOptimizeAll','BtnCustomize','BtnRevertAll','LblActionHint',
-        'BtnMainTab1','TxtNavTab1','BadgeNavTab1','TxtBadgeNavTab1',
+        'BtnMainTab1','TxtNavTab1',
         'BtnMainTab2','TxtNavTab2','BadgeNavTab2','TxtBadgeNavTab2',
         'BtnMainTab3','TxtNavTab3','BadgeNavTab3','TxtBadgeNavTab3',
         'TxtOs','TxtGamesDetected',
@@ -8841,8 +8963,6 @@ function Start-WindowsHeroGui {
         'BtnMatchMode','TxtMatchTitle','TxtMatchSub','ChipMatch','TxtMatchChip',
         'BtnCleanCaches','TxtCacheTitle','TxtCacheSub','ChipCache','TxtCacheChip',
         'BtnRevertGameVideo','TxtRevVidTitle','TxtRevVidSub','ChipRevVid','TxtRevVidChip',
-        'BtnJumpNetLab','TxtNetTileTitle','TxtNetTileSub','ChipNetTile','TxtNetTileChip',
-        'TxtHygieneSvc','TxtHygieneTask','TxtHygieneHib','TxtHygienePrn',
         # Tab 2 Controls (Network & Bufferbloat Lab)
         'BannerNetWifi','TxtNetWifiWarn',
         'BtnNetRunTest','BtnNetLoop','BtnNetMonitor','BtnNetOptimize','BtnNetReset','LblNetGrade','BorderNetGrade','TxtNetGrade',
@@ -9013,7 +9133,7 @@ function Start-WindowsHeroGui {
         'Get-PlatformPowerProfile','Test-OsDriveIsSsd','Test-HasPhysicalPrinter','Get-WindowsHeroServiceTargets','Get-WindowsHeroPolicyTargets','Get-WindowsHeroTaskTargets','Test-Is8Core16ThreadOrHigher','Get-DefaultOptimizeOptions','Test-IsAdmin','Write-AppLog',
         'Get-DisplayRefreshInfo','Set-DisplayRefreshRate',
         'Get-SteamAndCs2Paths','Get-InstalledCompetitiveGames','Get-ActiveEthernetAdapter','Get-ActiveWifiAdapter','Test-WifiIsActive','Get-CpuTopologyInfo','Get-AfterburnerExePath',
-        'Get-NvidiaSmartOcProfile','Get-AmdSmartOcProfile','Get-IntelGpuAdvisoryProfile','Initialize-AdlxApi','Invoke-QueryAdlxMetrics','Invoke-ApplyAdlxGpuOc','Export-AmdAdrenalinProfileXml','Get-GpuInfo','Get-NvidiaGpuInfo',
+        'Get-NvidiaSmartOcProfile','Get-AmdSmartOcProfile','Get-IntelGpuAdvisoryProfile','Initialize-AdlxApi','Invoke-AdlxOutOfProcess','Invoke-QueryAdlxMetrics','Invoke-ApplyAdlxGpuOc','Export-AmdAdrenalinProfileXml','Get-GpuInfo','Get-NvidiaGpuInfo',
         'Get-SmbiosType17Dimms','Decode-RamPartNumber','Test-ResizableBarEnabled','Get-MotherboardBiosPaths','Get-PlatformBiosGuide','Get-BiosAndRamProfile',
         'Get-FpsDrainSoftwareAudit','Get-SteamShortcutPaths','Get-Cs2ShortcutPaths','Get-Cs2VideoAdvisory','Get-SystemAuditSnapshot',
         'Test-LoopbackTcp','Wait-NicUp','Get-PowerCfgAcIndex','Resolve-NicEnumValue','Invoke-OptimizeCs2VideoConfig','Invoke-ConfigureSteamNoCore0Default','Invoke-ApplyNvidiaDrsCs2Profile','Initialize-PowerOverlayApi','Set-Win11PowerOverlay','Get-Win11PowerOverlay','Invoke-MigrateLegacyBaselines','Save-BaselineOnce',
@@ -9228,11 +9348,6 @@ function Start-WindowsHeroGui {
             & $setChipStyle $ctl.ChipRevVid $ctl.TxtRevVidChip 'UNDO' '#271E0B' '#785A28' '#FBBF24'
         }
 
-        & $setBtnStyle $ctl.BtnJumpNetLab '#082436' '#0284C7' '#E0F2FE'
-        $ctl.TxtNetTileTitle.Text = if ($isEs) { 'Laboratorio de Red y Bufferbloat' } else { 'Network & Bufferbloat Lab' }
-        $ctl.TxtNetTileSub.Text   = if ($isEs) { & $u 'Gr\u00E1ficos en vivo, box-plots y mapa CS2/Valorant/FACEIT' } else { 'Live sparklines, box-plots & CS2/Valorant/FACEIT map' }
-        & $setChipStyle $ctl.ChipNetTile $ctl.TxtNetTileChip $(if ($isEs) { 'ABRIR' } else { 'OPEN' }) '#0C4A6E' '#38BDF8' '#BAE6FD'
-
         # 7. Tab 2 Action Buttons (Emerald Green active/completed states)
         if ($netState.Running -and $netState.Mode -eq 'FULL') {
             & $setBtnStyle $ctl.BtnNetRunTest '#7F1D1D' '#F43F5E' '#FFE4E6'
@@ -9328,7 +9443,6 @@ function Start-WindowsHeroGui {
     $ctl.BtnMainTab1.Add_Click({ & $switchMainTab 1 })
     $ctl.BtnMainTab2.Add_Click({ & $switchMainTab 2 })
     $ctl.BtnMainTab3.Add_Click({ & $switchMainTab 3 })
-    $ctl.BtnJumpNetLab.Add_Click({ & $switchMainTab 2 })
 
     $buildAuditRow = {
         param([string]$Severity, [bool]$IsOk, [string]$Title, [string]$Detail)
@@ -9691,13 +9805,8 @@ function Start-WindowsHeroGui {
         $gNames = if ($s.DetectedGameNames -and $s.DetectedGameNames.Count -gt 0) { $s.DetectedGameNames -join ', ' } else { if ($isEs) { 'Universal Win11' } else { 'Universal Win11' } }
         $ctl.TxtGamesDetected.Text = if ($isEs) { "Juegos: $gNames" } else { "Games: $gNames" }
 
-        # Circular Readiness Ring Gauge + Nav Tab 1 Badge
+        # Circular Readiness Ring Gauge
         & $updateScoreRing ([int]$s.Score)
-        if ($s.Score -ge 100) {
-            & $setChipStyle $ctl.BadgeNavTab1 $ctl.TxtBadgeNavTab1 '100%' '#064E3B' '#059669' '#34D399'
-        } else {
-            & $setChipStyle $ctl.BadgeNavTab1 $ctl.TxtBadgeNavTab1 "$($s.Score)%" '#451A03' '#B45309' '#FBBF24'
-        }
 
         # Card 1: CPU & Scheduler
         $ctl.TxtCpuName.Text = $s.CpuName
@@ -9743,7 +9852,7 @@ function Start-WindowsHeroGui {
                 $ctl.TxtAbStatus.Text = if ($isEs) { 'OC persistente al inicio activo (0% consumo)' } else { 'Persistent Boot OC Active (0% overhead)' }
             } else {
                 & $setChipStyle $ctl.OcStatusBadge $ctl.LblOcOnly $(if ($isEs) { 'LISTO' } else { 'READY' }) '#18181B' '#3F3F46' '#A1A1AA'
-                $ctl.TxtAbStatus.Text = if ($isEs) { 'Incluido en Optimizar 1-Clic' } else { 'Included automatically in 1-Click Optimize' }
+                $ctl.TxtAbStatus.Text = if ($isEs) { 'OC al inicio: Listo (0% consumo en segundo plano)' } else { 'Boot OC: Ready (0% background overhead)' }
             }
             $ctl.GridOcButtons.Visibility = 'Visible'
         } elseif ($g.IsAmd) {
@@ -9783,17 +9892,20 @@ function Start-WindowsHeroGui {
             $ctl.GridOcButtons.Visibility = 'Collapsed'
         }
 
-        # Card 3: Memory & Live RAM Usage Meter
+        # Card 3: Memory & Live RAM Usage Meter (Channel topology badge here; EXPO/XMP status lives on Tab 3 pill to avoid repetition)
         $ramSpeedStr = if ($s.RamSpeed -gt 0) { "$($s.RamType)-$($s.RamSpeed)" } else { "$($s.RamType)" }
         $ctl.TxtRamTotal.Text = "$($s.RamGb) GB $ramSpeedStr"
+        $chMode = if ($s.BiosRam -and $s.BiosRam.ChannelMode) { [string]$s.BiosRam.ChannelMode } else { '' }
         if ($s.BiosRam -and $s.BiosRam.IsSolderedRam) {
             & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip 'SOLDERED' '#064E3B' '#059669' '#34D399'
-        } elseif ($s.RamSpeed -gt 0 -and $s.ExpoOk) {
-            & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip $(if ($s.IsAmd) { 'EXPO OK' } else { 'XMP OK' }) '#064E3B' '#059669' '#34D399'
-        } elseif ($s.RamSpeed -gt 0) {
-            & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip $(if ($s.IsAmd) { 'ENABLE EXPO' } else { 'ENABLE XMP' }) '#451A03' '#B45309' '#FBBF24'
+        } elseif ($chMode -match 'Quad') {
+            & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip 'QUAD-CH' '#064E3B' '#059669' '#34D399'
+        } elseif ($chMode -match 'Dual') {
+            & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip 'DUAL-CH' '#064E3B' '#059669' '#34D399'
+        } elseif ($chMode -match 'Single') {
+            & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip 'SINGLE-CH' '#451A03' '#B45309' '#FBBF24'
         } else {
-            & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip 'RAM' '#18181B' '#3F3F46' '#A1A1AA'
+            & $setChipStyle $ctl.ExpoBadge $ctl.TxtExpoChip "$($s.RamType)" '#18181B' '#3F3F46' '#A1A1AA'
         }
         $usedGb = if ($null -ne $s.UsedRamGb) { $s.UsedRamGb } else { [math]::Round([math]::Max(0, $s.RamGb - $s.FreeRamGb), 1) }
         $usedPct = if ($null -ne $s.RamUsedPct) { [int]$s.RamUsedPct } elseif ($s.RamGb -gt 0) { [int][math]::Round(($usedGb / $s.RamGb) * 100) } else { 0 }
@@ -9815,7 +9927,7 @@ function Start-WindowsHeroGui {
                 & $setChipStyle $ctl.BadgeNavTab2 $ctl.TxtBadgeNavTab2 'WI-FI!' '#4C0519' '#E11D48' '#FB7185'
             }
         } elseif ($s.Nic) {
-            $cLbl = if ($connType -eq 'Ethernet+WiFi') { 'WIRED + WI-FI' } else { "WIRED $($s.Nic.LinkSpeed)" }
+            $cLbl = if ($connType -eq 'Ethernet+WiFi') { 'WIRED + WI-FI' } else { 'WIRED' }
             & $setChipStyle $ctl.ConnModeBadge $ctl.TxtConnModeChip $cLbl '#064E3B' '#059669' '#34D399'
             $ctl.TxtNetSummary.Text = "$($s.Nic.Name) ($($s.Nic.LinkSpeed))"
             $ctl.TxtNetSummary.Foreground = $brushConv.ConvertFrom('#F4F4F5')
@@ -9853,20 +9965,6 @@ function Start-WindowsHeroGui {
         } else {
             & $setChipStyle $ctl.BaselineBadge $ctl.TxtBaselineChip $(if ($isEs) { 'SIN COPIA BASE' } else { 'NO BASELINE YET' }) '#451A03' '#B45309' '#FBBF24'
         }
-
-        # Live Hygiene Footer Well
-        $svcT = if ($null -ne $s.ServicesTunedCount) { "$($s.ServicesTunedCount)/$($s.ServicesTotalCount)" } else { '--/--' }
-        $tskT = if ($null -ne $s.TasksDisabledCount) { "$($s.TasksDisabledCount)/$($s.TasksTotalCount)" } else { '--/--' }
-        $ctl.TxtHygieneSvc.Text  = if ($isEs) { "Servicios: $svcT" } else { "Services: $svcT" }
-        $ctl.TxtHygieneTask.Text = if ($isEs) { "Tareas OFF: $tskT" } else { "Tasks Off: $tskT" }
-        if ($s.IsLaptop -or $s.HasBattery) {
-            $ctl.TxtHygieneHib.Text = if ($isEs) { 'Hibernar: Protegido' } else { 'Hibernate: Protected' }
-            $ctl.TxtHygieneHib.Foreground = $brushConv.ConvertFrom('#34D399')
-        } else {
-            $ctl.TxtHygieneHib.Text = if ($s.HibernateOff) { 'Hibernate: OFF' } else { 'Hibernate: ON' }
-            $ctl.TxtHygieneHib.Foreground = $brushConv.ConvertFrom($(if ($s.HibernateOff) { '#34D399' } else { '#A1A1AA' }))
-        }
-        $ctl.TxtHygienePrn.Text = if ($s.HasPhysicalPrinter) { if ($isEs) { 'Impresora: Protegida' } else { 'Printer: Protected' } } else { if ($isEs) { 'Impresora: Ninguna' } else { 'Printer: None' } }
 
         # Conditional Penalty Software Tab & Structured Rows
         if ($s.FpsDrainAudit) {
@@ -9921,7 +10019,7 @@ function Start-WindowsHeroGui {
             $ctl.TxtHeroTagline.Text      = 'Estudio Universal Windows 11 Gaming  |  CS2, Valorant, Apex, Fortnite y Todos los FPS'
             $ctl.LblScoreTitle.Text       = 'ESTADO'
             $ctl.LblActionHint.Text       = & $u 'Auto-OC GPU Nativo  |  Copia Base Bloqueada  |  100% Reversible'
-            $ctl.TxtNavTab1.Text          = 'Optimizar (1 Clic)'
+            $ctl.TxtNavTab1.Text          = 'Sistema y Juegos'
             $ctl.TxtNavTab2.Text          = 'Laboratorio de Red y Bufferbloat'
             $ctl.TxtNavTab3.Text          = 'Optimizador BIOS y RAM'
             $ctl.LblCpuHdr.Text           = 'CPU Y PLANIFICADOR'
@@ -9961,7 +10059,7 @@ function Start-WindowsHeroGui {
             $ctl.TxtHeroTagline.Text      = 'Universal Windows 11 Gaming Studio  |  CS2, Valorant, Apex, Fortnite & All FPS'
             $ctl.LblScoreTitle.Text       = 'READY'
             $ctl.LblActionHint.Text       = 'Native GPU Auto-OC  |  Locked Baseline Backup  |  100% Reversible'
-            $ctl.TxtNavTab1.Text          = '1-Click Optimize'
+            $ctl.TxtNavTab1.Text          = 'System & Games'
             $ctl.TxtNavTab2.Text          = 'Network & Bufferbloat Lab'
             $ctl.TxtNavTab3.Text          = 'BIOS & RAM Optimizer'
             $ctl.LblCpuHdr.Text           = 'CPU & SCHEDULER'
