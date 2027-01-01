@@ -37,7 +37,9 @@ param(
     [switch]$TestGuiLoad,
     [switch]$TestNetEngine,
     [switch]$LightTheme,
-    [switch]$DarkTheme
+    [switch]$DarkTheme,
+    [string]$CapturePng = '',
+    [int]$CaptureTab = 1
 )
 
 $ErrorActionPreference = 'Continue'
@@ -2627,6 +2629,7 @@ function Get-SystemAuditSnapshot {
         DefenderOn         = $defOn
         FaceitPresent      = [bool]$faceit
         HasBackup          = (Test-Path (Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'baseline_backup.json'))
+        IsOptimizedApplied = (Test-Path (Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'optimized_state.json'))
         FpsDrainAudit      = (Get-FpsDrainSoftwareAudit)
         Score              = $score
         AuditPassedCount   = $auditPassedCount
@@ -4518,6 +4521,12 @@ public static class WindowsHeroMouseApi {
         try { Start-Process -FilePath $cs2.SteamExe -ArgumentList '-silent' } catch {}
     }
 
+    # Record applied state so 1-Click Optimize stays clearly marked green even across restarts or Wi-Fi warnings
+    try {
+        $optMarker = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'optimized_state.json'
+        ([ordered]@{ AppliedAt = (Get-Date).ToString('o'); Version = $script:Version } | ConvertTo-Json -Compress) | Set-Content -Path $optMarker -Encoding UTF8 -Force -ErrorAction SilentlyContinue
+    } catch {}
+
     Write-AppLog "=== ALL DONE! Windows 11, multi-game GPU/DPI pins, network & native GPU tuning applied. Reboot once for full effect. ===" $LogQueue
     return "[OK] 1-Click Windows 11 Gaming Optimization complete! Reboot once for full effect."
 }
@@ -4956,12 +4965,14 @@ public static class WindowsHeroMouseApi {
         if ($restoredCfgs -gt 0) { Write-AppLog "[OK] Restored $restoredCfgs original CS2 video/launch config files." $LogQueue }
     }
 
-    # Remove Desktop No-Core-0 shortcut created by WindowsHero
+    # Remove Desktop No-Core-0 shortcut & applied state marker created by WindowsHero
     $deskBat = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Launch_Steam_CS2_NoCore0.bat'
     if (Test-Path $deskBat) { Remove-Item -Path $deskBat -Force -ErrorAction SilentlyContinue }
+    $optMarker = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'optimized_state.json'
+    if (Test-Path $optMarker) { Remove-Item -Path $optMarker -Force -ErrorAction SilentlyContinue }
 
-    Write-AppLog "=== Factory Revert Complete (baseline from $($bak.SavedAt))! Reboot once to finish restoring. ===" $LogQueue
-    return "[OK] Factory Revert complete! Reboot once to finish restoring."
+    Write-AppLog "=== Restore All Complete (baseline from $($bak.SavedAt))! Reboot once to finish restoring. ===" $LogQueue
+    return "[OK] Restore All complete! Reboot once to finish restoring."
 }
 
 function Invoke-RevertGameVideoConfigsAction([object]$LogQueue = $null) {
@@ -8318,7 +8329,7 @@ $script:WpfXaml = @"
                                     <Button x:Name="BtnCustomize" Grid.Column="0" Content="Customize (15/15)" Style="{StaticResource ActionBtn}"
                                             Height="30" Padding="8,0" FontSize="11.2"
                                             ToolTip="All 15 default optimal modules are enabled; click to customize."/>
-                                    <Button x:Name="BtnRevertAll" Grid.Column="2" Content="Factory Revert" Style="{StaticResource ActionBtn}"
+                                    <Button x:Name="BtnRevertAll" Grid.Column="2" Content="Restore All" Style="{StaticResource ActionBtn}"
                                             Height="30" Padding="8,0" FontSize="11.2" Foreground="#FBBF24" BorderBrush="#52401E"
                                             ToolTip="Restores every Windows, service, task, hibernate, network &amp; GPU setting from baseline_backup.json"/>
                                 </Grid>
@@ -8352,7 +8363,7 @@ $script:WpfXaml = @"
                                         <ColumnDefinition Width="8"/>
                                         <ColumnDefinition Width="1*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Button x:Name="BtnSmartOc" Grid.Column="0" Content="Auto-OC GPU" Style="{StaticResource NvidiaBtn}" Height="30" Padding="10,0" FontSize="11.5"/>
+                                    <Button x:Name="BtnSmartOc" Grid.Column="0" Content="Auto-OC GPU" Style="{StaticResource ActionBtn}" Height="30" Padding="10,0" FontSize="11.5"/>
                                     <Button x:Name="BtnRevertOc" Grid.Column="2" Content="Stock GPU" Style="{StaticResource ActionBtn}" Height="30" Padding="8,0" FontSize="11.5" Foreground="#FBBF24" BorderBrush="#52401E"/>
                                 </Grid>
                             </StackPanel>
@@ -8369,7 +8380,7 @@ $script:WpfXaml = @"
                                 <TextBlock x:Name="LblMatchHdr" Grid.Row="0" Text="MATCH-DAY UTILITIES" FontSize="9.5" FontWeight="Bold" Foreground="#71717A" Margin="0,0,0,6"/>
 
                                 <UniformGrid Grid.Row="1" Columns="1" Rows="4">
-                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Background="#171632" BorderBrush="#4F46E5" Margin="0,0,0,5" VerticalAlignment="Stretch"
+                                    <Button x:Name="BtnSteamAffinity" Style="{StaticResource TileBtn}" Margin="0,0,0,5" VerticalAlignment="Stretch"
                                             ToolTip="Cleanly restarts Steam without Core 0 so games inherit clean non-Core-0 affinity">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -8378,10 +8389,10 @@ $script:WpfXaml = @"
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
                                                 <TextBlock x:Name="TxtSteamTitle" Text="Launch Steam (No Core 0)" FontSize="11.2" FontWeight="SemiBold" Foreground="#F4F4F5" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock x:Name="TxtSteamSub" Text="Frees Core 0 for OS/DPC &amp; Anti-Cheat" FontSize="9.4" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                                <TextBlock x:Name="TxtSteamSub" Text="Frees Core 0 for OS/DPC &amp; Anti-Cheat" FontSize="9.4" Foreground="#71717A" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                             </StackPanel>
-                                            <Border x:Name="ChipSteam" Grid.Column="1" Background="#1E1B4B" BorderBrush="#6366F1" BorderThickness="1" CornerRadius="5" Padding="7,1" VerticalAlignment="Center">
-                                                <TextBlock x:Name="TxtSteamChip" Text="RUN" FontFamily="Consolas" FontSize="8.8" FontWeight="Bold" Foreground="#C7D2FE"/>
+                                            <Border x:Name="ChipSteam" Grid.Column="1" Background="#14141A" BorderBrush="#3F3F46" BorderThickness="1" CornerRadius="5" Padding="7,1" VerticalAlignment="Center">
+                                                <TextBlock x:Name="TxtSteamChip" Text="RUN" FontFamily="Consolas" FontSize="8.8" FontWeight="Bold" Foreground="#A1A1AA"/>
                                             </Border>
                                         </Grid>
                                     </Button>
@@ -9666,14 +9677,18 @@ function Start-WindowsHeroGui {
         $cnt = @($selectedOptions.Values | Where-Object { $_ -eq $true }).Count
         $snapNow = if ($state) { $state.Snapshot } else { $null }
         $is100 = ($snapNow -and $snapNow.Score -ge 100)
-        $optGreen = ($doneActions['OptimizeAll'] -or $is100)
+        $optApplied = [bool]($doneActions['OptimizeAll'] -or $is100 -or ($snapNow -and $snapNow.IsOptimizedApplied))
 
-        # 1. Master 1-Click Hero Button + Top Command Deck Frame
-        if ($optGreen) {
+        # 1. Master 1-Click Hero Button + Command Card Frame (turns Emerald Green once applied!)
+        if ($optApplied) {
             & $setBtnStyle $ctl.BtnOptimizeAll '#059669' '#34D399' '#FFFFFF'
             $ctl.HeroCommandDeck.Background  = $brushConv.ConvertFrom('#0C1914')
             $ctl.HeroCommandDeck.BorderBrush = $brushConv.ConvertFrom('#10B981')
-            $ctl.BtnOptimizeAll.Content = if ($isEs) { '[OK] Win11 Optimizado (100%)' } else { '[OK] Win11 Optimized (100%)' }
+            if ($is100) {
+                $ctl.BtnOptimizeAll.Content = if ($isEs) { '[OK] Optimizaciones Aplicadas (100%)' } else { '[OK] Optimizations Applied (100%)' }
+            } else {
+                $ctl.BtnOptimizeAll.Content = if ($isEs) { '[OK] Optimizaciones Aplicadas' } else { '[OK] Optimizations Applied' }
+            }
         } else {
             & $setBtnStyle $ctl.BtnOptimizeAll '#6366F1' '#818CF8' '#FFFFFF'
             $ctl.HeroCommandDeck.Background  = $brushConv.ConvertFrom('#111116')
@@ -9681,7 +9696,7 @@ function Start-WindowsHeroGui {
             $ctl.BtnOptimizeAll.Content = if ($isEs) { 'Optimizar Windows 11 (1 Clic)' } else { '1-Click Optimize Windows 11' }
         }
 
-        # 2. Customize Button
+        # 2. Customize Button (green once customized)
         $cLbl = if ($isEs) { 'Personalizar' } else { 'Customize' }
         if ($doneActions['Customize']) {
             & $setBtnStyle $ctl.BtnCustomize '#064E3B' '#34D399' '#A7F3D0'
@@ -9691,25 +9706,20 @@ function Start-WindowsHeroGui {
             $ctl.BtnCustomize.Content = "$cLbl ($cnt/$($selectedOptions.Count))"
         }
 
-        # 3. Rescan Button
-        if ($doneActions['Rescan']) {
-            & $setBtnStyle $ctl.BtnRescan '#064E3B' '#34D399' '#A7F3D0'
-            $ctl.BtnRescan.Content = if ($isEs) { '[OK] Escaneado' } else { '[OK] Scanned' }
-        } else {
-            & $setBtnStyle $ctl.BtnRescan '#18181B' '#3F3F46' '#F4F4F5'
-            $ctl.BtnRescan.Content = if ($isEs) { 'Reescanear' } else { 'Rescan' }
-        }
+        # 3. Rescan Button (repetitive action - always clean default color)
+        & $setBtnStyle $ctl.BtnRescan '#18181B' '#3F3F46' '#F4F4F5'
+        $ctl.BtnRescan.Content = if ($isEs) { 'Reescanear' } else { 'Rescan' }
 
-        # 4. Factory Revert Button
+        # 4. Restore All Button (warm amber highlight by default; green once restored)
         if ($doneActions['RevertAll']) {
             & $setBtnStyle $ctl.BtnRevertAll '#064E3B' '#34D399' '#A7F3D0'
-            $ctl.BtnRevertAll.Content = if ($isEs) { '[OK] Restaurado' } else { '[OK] Reverted' }
+            $ctl.BtnRevertAll.Content = if ($isEs) { '[OK] Restaurado' } else { '[OK] Restored' }
         } else {
             & $setBtnStyle $ctl.BtnRevertAll '#18181B' '#52401E' '#FBBF24'
-            $ctl.BtnRevertAll.Content = if ($isEs) { 'Restaurar' } else { 'Factory Revert' }
+            $ctl.BtnRevertAll.Content = if ($isEs) { 'Restaurar Todo' } else { 'Restore All' }
         }
 
-        # 5. Vendor-Exclusive GPU Auto-OC + Stock GPU Buttons (NVIDIA & AMD Radeon)
+        # 5. Vendor-Exclusive GPU Auto-OC + Stock GPU Buttons (neutral idle -> green when active; Stock GPU highlighted amber)
         $gNow = if ($snapNow) { $snapNow.Gpu } else { $null }
         $ocActive = ($doneActions['SmartOc'] -or ($gNow -and $gNow.SupportsAutoOc -and $gNow.OcTaskRegistered))
         $isAmdGpu = ($gNow -and $gNow.IsAmd)
@@ -9717,14 +9727,10 @@ function Start-WindowsHeroGui {
             & $setBtnStyle $ctl.BtnSmartOc '#059669' '#34D399' '#FFFFFF'
             $ctl.BtnSmartOc.Content = if ($isEs) { '[OK] Auto-OC Activo' } else { '[OK] Auto-OC Active' }
             $ctl.CardGpuOc.BorderBrush = $brushConv.ConvertFrom('#10B981')
-        } elseif ($isAmdGpu) {
-            & $setBtnStyle $ctl.BtnSmartOc '#881337' '#FB7185' '#FFF1F2'
-            $ctl.BtnSmartOc.Content = if ($isEs) { 'Ajustar Radeon GPU' } else { 'Tune Radeon GPU' }
-            $ctl.CardGpuOc.BorderBrush = $brushConv.ConvertFrom('#4C1D24')
         } else {
-            & $setBtnStyle $ctl.BtnSmartOc '#065F46' '#10B981' '#ECFDF5'
-            $ctl.BtnSmartOc.Content = 'Auto-OC GPU'
-            $ctl.CardGpuOc.BorderBrush = $brushConv.ConvertFrom('#1E3A2F')
+            & $setBtnStyle $ctl.BtnSmartOc '#18181B' '#3F3F46' '#F4F4F5'
+            $ctl.BtnSmartOc.Content = if ($isAmdGpu) { if ($isEs) { 'Auto-OC Radeon' } else { 'Auto-OC Radeon' } } else { 'Auto-OC GPU' }
+            $ctl.CardGpuOc.BorderBrush = $brushConv.ConvertFrom('#27272A')
         }
         if ($doneActions['RevertOc']) {
             & $setBtnStyle $ctl.BtnRevertOc '#064E3B' '#34D399' '#A7F3D0'
@@ -9734,54 +9740,27 @@ function Start-WindowsHeroGui {
             $ctl.BtnRevertOc.Content = if ($isEs) { 'GPU Stock' } else { 'Stock GPU' }
         }
 
-        # 6. Raycast-Style 2-Line Match-Day Action Tiles
-        if ($doneActions['SteamAffinity']) {
-            & $setBtnStyle $ctl.BtnSteamAffinity '#064E3B' '#34D399' '#A7F3D0'
-            $ctl.TxtSteamTitle.Text = if ($isEs) { 'Steam Iniciado (Sin Core 0)' } else { 'Steam Launched (No Core 0)' }
-            $ctl.TxtSteamTitle.Foreground = $brushConv.ConvertFrom($doneTileFg)
-            $ctl.TxtSteamSub.Text = if ($isEs) { 'Afinidad aplicada y acceso directo guardado' } else { 'Affinity applied & Desktop shortcut saved' }
-            $ctl.TxtSteamSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
-            & $setChipStyle $ctl.ChipSteam $ctl.TxtSteamChip 'OK' '#059669' '#34D399' '#FFFFFF'
-        } else {
-            & $setBtnStyle $ctl.BtnSteamAffinity '#171632' '#4F46E5' '#F4F4F5'
-            $ctl.TxtSteamTitle.Text = if ($isEs) { 'Iniciar Steam (Sin Core 0)' } else { 'Launch Steam (No Core 0)' }
-            $ctl.TxtSteamTitle.Foreground = $brushConv.ConvertFrom('#F4F4F5')
-            $ctl.TxtSteamSub.Text = if ($isEs) { 'Libera Core 0 para OS/DPC y Anti-Cheat' } else { 'Frees Core 0 for OS/DPC & Anti-Cheat' }
-            $ctl.TxtSteamSub.Foreground = $brushConv.ConvertFrom('#94A3B8')
-            & $setChipStyle $ctl.ChipSteam $ctl.TxtSteamChip 'RUN' '#1E1B4B' '#6366F1' '#C7D2FE'
-        }
+        # 6. Match-Day Utilities (repetitive commands stay neutral default; ONLY Restore tile highlighted amber -> green once restored)
+        & $setBtnStyle $ctl.BtnSteamAffinity '#18181B' '#3F3F46' '#F4F4F5'
+        $ctl.TxtSteamTitle.Text = if ($isEs) { 'Iniciar Steam (Sin Core 0)' } else { 'Launch Steam (No Core 0)' }
+        $ctl.TxtSteamTitle.Foreground = $brushConv.ConvertFrom('#F4F4F5')
+        $ctl.TxtSteamSub.Text = if ($isEs) { 'Libera Core 0 para OS/DPC y Anti-Cheat' } else { 'Frees Core 0 for OS/DPC & Anti-Cheat' }
+        $ctl.TxtSteamSub.Foreground = $brushConv.ConvertFrom('#71717A')
+        & $setChipStyle $ctl.ChipSteam $ctl.TxtSteamChip 'RUN' '#14141A' '#3F3F46' '#A1A1AA'
 
-        if ($doneActions['MatchMode']) {
-            & $setBtnStyle $ctl.BtnMatchMode '#064E3B' '#34D399' '#A7F3D0'
-            $ctl.TxtMatchTitle.Text = if ($isEs) { 'Modo Partida FPS Listo' } else { 'FPS Match Mode Ready' }
-            $ctl.TxtMatchTitle.Foreground = $brushConv.ConvertFrom($doneTileFg)
-            $ctl.TxtMatchSub.Text = if ($isEs) { 'RAM liberada y sensores en segundo plano cerrados' } else { 'Idle RAM trimmed & background pollers closed' }
-            $ctl.TxtMatchSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
-            & $setChipStyle $ctl.ChipMatch $ctl.TxtMatchChip 'OK' '#059669' '#34D399' '#FFFFFF'
-        } else {
-            & $setBtnStyle $ctl.BtnMatchMode '#18181B' '#3F3F46' '#F4F4F5'
-            $ctl.TxtMatchTitle.Text = if ($isEs) { 'Modo Partida FPS' } else { 'FPS Match Mode' }
-            $ctl.TxtMatchTitle.Foreground = $brushConv.ConvertFrom('#F4F4F5')
-            $ctl.TxtMatchSub.Text = if ($isEs) { 'Cierra navegadores/sensores y libera RAM' } else { 'Closes browsers & sensors, frees idle RAM' }
-            $ctl.TxtMatchSub.Foreground = $brushConv.ConvertFrom('#71717A')
-            & $setChipStyle $ctl.ChipMatch $ctl.TxtMatchChip 'RUN' '#14141A' '#3F3F46' '#A1A1AA'
-        }
+        & $setBtnStyle $ctl.BtnMatchMode '#18181B' '#3F3F46' '#F4F4F5'
+        $ctl.TxtMatchTitle.Text = if ($isEs) { 'Modo Partida FPS' } else { 'FPS Match Mode' }
+        $ctl.TxtMatchTitle.Foreground = $brushConv.ConvertFrom('#F4F4F5')
+        $ctl.TxtMatchSub.Text = if ($isEs) { 'Cierra navegadores/sensores y libera RAM' } else { 'Closes browsers & sensors, frees idle RAM' }
+        $ctl.TxtMatchSub.Foreground = $brushConv.ConvertFrom('#71717A')
+        & $setChipStyle $ctl.ChipMatch $ctl.TxtMatchChip 'RUN' '#14141A' '#3F3F46' '#A1A1AA'
 
-        if ($doneActions['CleanCaches']) {
-            & $setBtnStyle $ctl.BtnCleanCaches '#064E3B' '#34D399' '#A7F3D0'
-            $ctl.TxtCacheTitle.Text = if ($isEs) { 'Shaders Limpiados' } else { 'Shader Caches Cleaned' }
-            $ctl.TxtCacheTitle.Foreground = $brushConv.ConvertFrom($doneTileFg)
-            $ctl.TxtCacheSub.Text = if ($isEs) { 'Listo para reconstruir shaders limpios' } else { 'Ready for fresh stutter-free shader rebuild' }
-            $ctl.TxtCacheSub.Foreground = $brushConv.ConvertFrom('#A7F3D0')
-            & $setChipStyle $ctl.ChipCache $ctl.TxtCacheChip 'OK' '#059669' '#34D399' '#FFFFFF'
-        } else {
-            & $setBtnStyle $ctl.BtnCleanCaches '#18181B' '#3F3F46' '#F4F4F5'
-            $ctl.TxtCacheTitle.Text = if ($isEs) { 'Limpiar Todos los Shaders' } else { 'Clean All Shader Caches' }
-            $ctl.TxtCacheTitle.Foreground = $brushConv.ConvertFrom('#F4F4F5')
-            $ctl.TxtCacheSub.Text = if ($isEs) { 'Limpia DirectX, NVIDIA/AMD/Intel y Juegos' } else { 'Purges DirectX, NVIDIA/AMD/Intel & Game Caches' }
-            $ctl.TxtCacheSub.Foreground = $brushConv.ConvertFrom('#71717A')
-            & $setChipStyle $ctl.ChipCache $ctl.TxtCacheChip 'RUN' '#14141A' '#3F3F46' '#A1A1AA'
-        }
+        & $setBtnStyle $ctl.BtnCleanCaches '#18181B' '#3F3F46' '#F4F4F5'
+        $ctl.TxtCacheTitle.Text = if ($isEs) { 'Limpiar Todos los Shaders' } else { 'Clean All Shader Caches' }
+        $ctl.TxtCacheTitle.Foreground = $brushConv.ConvertFrom('#F4F4F5')
+        $ctl.TxtCacheSub.Text = if ($isEs) { 'Limpia DirectX, NVIDIA/AMD/Intel y Juegos' } else { 'Purges DirectX, NVIDIA/AMD/Intel & Game Caches' }
+        $ctl.TxtCacheSub.Foreground = $brushConv.ConvertFrom('#71717A')
+        & $setChipStyle $ctl.ChipCache $ctl.TxtCacheChip 'RUN' '#14141A' '#3F3F46' '#A1A1AA'
 
         if ($doneActions['RevertGameVideo']) {
             & $setBtnStyle $ctl.BtnRevertGameVideo '#064E3B' '#34D399' '#A7F3D0'
@@ -9799,13 +9778,10 @@ function Start-WindowsHeroGui {
             & $setChipStyle $ctl.ChipRevVid $ctl.TxtRevVidChip 'UNDO' '#271E0B' '#785A28' '#FBBF24'
         }
 
-        # 7. Tab 2 Action Buttons (Emerald Green active/completed states)
+        # 7. Tab 2 & Tab 3 Action Buttons (stateful optimize/active toggles = green; repetitive refresh = neutral default)
         if ($netState.Running -and $netState.Mode -eq 'FULL') {
             & $setBtnStyle $ctl.BtnNetRunTest '#7F1D1D' '#F43F5E' '#FFE4E6'
             $ctl.BtnNetRunTest.Content = if ($isEs) { 'Detener Prueba' } else { 'Stop Test' }
-        } elseif ($doneActions['NetTest']) {
-            & $setBtnStyle $ctl.BtnNetRunTest '#059669' '#34D399' '#FFFFFF'
-            $ctl.BtnNetRunTest.Content = if ($isEs) { '[OK] Repetir Bufferbloat' } else { '[OK] Re-Run Bufferbloat' }
         } else {
             & $setBtnStyle $ctl.BtnNetRunTest '#6366F1' '#818CF8' '#FFFFFF'
             $ctl.BtnNetRunTest.Content = if ($isEs) { 'Iniciar Prueba Bufferbloat' } else { 'Run Bufferbloat Test' }
@@ -9827,21 +9803,16 @@ function Start-WindowsHeroGui {
             $ctl.BtnNetMonitor.Content = if ($isEs) { 'Ping en Vivo' } else { 'Live Ping' }
         }
 
-        if ($doneActions['NetOpt']) {
+        if ($doneActions['NetOpt'] -or $optApplied) {
             & $setBtnStyle $ctl.BtnNetOptimize '#059669' '#34D399' '#FFFFFF'
             $ctl.BtnNetOptimize.Content = if ($isEs) { '[OK] Red Optimizada' } else { '[OK] Net Optimized' }
         } else {
-            & $setBtnStyle $ctl.BtnNetOptimize '#065F46' '#10B981' '#ECFDF5'
+            & $setBtnStyle $ctl.BtnNetOptimize '#18181B' '#3F3F46' '#F4F4F5'
             $ctl.BtnNetOptimize.Content = if ($isEs) { 'Optimizar Red (1 Clic)' } else { '1-Click Net Optimize' }
         }
 
-        if ($doneActions['BiosRefresh']) {
-            & $setBtnStyle $ctl.BtnBiosRefresh '#064E3B' '#34D399' '#A7F3D0'
-            $ctl.BtnBiosRefresh.Content = if ($isEs) { '[OK] Actualizado' } else { '[OK] Refreshed' }
-        } else {
-            & $setBtnStyle $ctl.BtnBiosRefresh '#18181B' '#3F3F46' '#F4F4F5'
-            $ctl.BtnBiosRefresh.Content = if ($isEs) { & $u 'Actualizar Telemetr\u00EDa' } else { 'Refresh Telemetry' }
-        }
+        & $setBtnStyle $ctl.BtnBiosRefresh '#18181B' '#3F3F46' '#F4F4F5'
+        $ctl.BtnBiosRefresh.Content = if ($isEs) { & $u 'Actualizar Telemetr\u00EDa' } else { 'Refresh Telemetry' }
     }
 
     $switchMainTab = {
@@ -10698,7 +10669,7 @@ function Start-WindowsHeroGui {
                     $bObj = Get-Content -Path $bakFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
                     if ($bObj -and $bObj.SavedAt) { $dtStr = " ($([DateTime]::Parse($bObj.SavedAt).ToString('yyyy-MM-dd HH:mm')))" }
                 } catch {}
-                "Original Pre-Tool Snapshot Locked$dtStr (Factory Revert always restores it)"
+                "Original Pre-Tool Snapshot Locked$dtStr (Restore All always restores it)"
             } else { 'Open as Admin to lock original pre-tool snapshot before any change' }
             $st.StatusMsg = "Ready. $bakInfo"
         } @($state)
@@ -10887,7 +10858,7 @@ function Start-WindowsHeroGui {
         }
         $ans = [Windows.MessageBox]::Show(
             "Restore every Windows setting, service, scheduled task, hibernate state, network property, game profile, Steam shortcut, and GPU clock back to your ORIGINAL settings captured before WindowsHero made any changes?$snapDate`n`n(Your original snapshot stays locked read-only and is never overwritten by repeated optimizations.)",
-            'WindowsHero - Confirm Factory Revert to Original Baseline',
+            'WindowsHero - Confirm Restore All to Original Baseline',
             [Windows.MessageBoxButton]::YesNo,
             [Windows.MessageBoxImage]::Question
         )
@@ -11243,7 +11214,7 @@ function Start-WindowsHeroGui {
         }
     })
 
-    & $switchMainTab 1
+    & $switchMainTab $(if ($CaptureTab -in 1,2,3) { $CaptureTab } else { 1 })
     & $setRelayFilter 'ALL'
     & $setBtnStyle $ctl.BtnMapRegion $activePillBg $activePillBd '#FFFFFF'
     & $applyUiLanguage $script:UiLang $false
@@ -11253,6 +11224,57 @@ function Start-WindowsHeroGui {
     & $triggerScan
     # Pre-warm Tab 2 global CS2/FACEIT/Valorant relay discovery silently in background!
     & $startNetWorker (Get-NetLabServerDiscoveryScript) 'ScanWorker'
+    if ($CapturePng) {
+        $script:capTicks = 0
+        $script:capMonStarted = $false
+        $capTimer = New-Object Windows.Threading.DispatcherTimer
+        $capTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+        $capTimer.Add_Tick({
+            $script:capTicks++
+            $auditDone = ($ctl.TxtScore.Text -ne '--%' -and $ctl.TxtScore.Text -ne '')
+            $netDone   = [bool]$netState.ServersReady
+            if ($CaptureTab -eq 2 -and $netDone -and -not $script:capMonStarted) {
+                $script:capMonStarted = $true
+                $ctl.BtnNetMonitor.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+                return
+            }
+            $waveReady = ($CaptureTab -ne 2) -or ($netState.PingHistory.Count -ge 12) -or ($script:capTicks -ge 44)
+            $ready = ($auditDone -and ($CaptureTab -ne 2 -or $netDone) -and $waveReady) -or ($script:capTicks -ge 50)
+            if (-not $ready) { return }
+            $capTimer.Stop()
+            try {
+                if ($CaptureTab -eq 2) {
+                    $netState.Cancel = $true
+                    $netState.MapDirty = $true; $netState.DistDirty = $true; $netState.SparkDirty = $true
+                    $win.UpdateLayout()
+                    Start-Sleep -Milliseconds 350
+                } else {
+                    $win.UpdateLayout()
+                    Start-Sleep -Milliseconds 250
+                }
+                $dir = Split-Path -Path $CapturePng -Parent
+                if ($dir -and -not (Test-Path $dir)) { New-Item -Path $dir -ItemType Directory -Force | Out-Null }
+                $root = $win.Content
+                $dpi = 144.0; $scale = $dpi / 96.0
+                $wPx = [int][Math]::Ceiling($root.ActualWidth * $scale)
+                $hPx = [int][Math]::Ceiling($root.ActualHeight * $scale)
+                $rtb = New-Object Windows.Media.Imaging.RenderTargetBitmap($wPx, $hPx, $dpi, $dpi, [Windows.Media.PixelFormats]::Pbgra32)
+                $dv  = New-Object Windows.Media.DrawingVisual
+                $dc  = $dv.RenderOpen()
+                $dc.DrawRectangle($win.Background, $null, (New-Object Windows.Rect(0, 0, $root.ActualWidth, $root.ActualHeight)))
+                $dc.DrawRectangle((New-Object Windows.Media.VisualBrush($root)), $null, (New-Object Windows.Rect(0, 0, $root.ActualWidth, $root.ActualHeight)))
+                $dc.Close()
+                $rtb.Render($dv)
+                $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+                $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+                $fs = [System.IO.File]::Create($CapturePng)
+                try { $enc.Save($fs) } finally { $fs.Close() }
+                Write-Host "Captured lossless PNG: $CapturePng (${wPx}x${hPx})"
+            } catch { Write-Host "Capture error: $($_.Exception.Message)" }
+            $win.Close()
+        })
+        $capTimer.Start()
+    }
     $null = $win.ShowDialog()
 }
 
