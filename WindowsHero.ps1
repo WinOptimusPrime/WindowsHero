@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    WindowsHero v1.1.0 - All-in-One Windows 11 Gaming Optimizer, One-Way UDP Network Lab, BIOS/RAM Inspector & Native Multi-GPU Auto-OC
+    WindowsHero v1.1.1 - All-in-One Windows 11 Gaming Optimizer, One-Way UDP Network Lab, BIOS/RAM Inspector & Native Multi-GPU Auto-OC
     Run directly from PowerShell (Administrator recommended):
         irm https://raw.githubusercontent.com/WinOptimusPrime/WindowsHero/main/WindowsHero.ps1 | iex
 
@@ -43,15 +43,126 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$script:Version    = '1.1.0'
-$script:DataDir    = Join-Path $env:USERPROFILE 'WindowsHero'
-$script:BackupPath = Join-Path $script:DataDir 'baseline_backup.json'
-$script:DrsBakDir  = Join-Path $script:DataDir 'nvidia_drs_backup'
-$script:LogPath    = Join-Path $script:DataDir 'windowshero.log'
-$script:OcTaskName = 'WindowsHero_Apply_GPU_OC_AtLogon'
+$script:Version               = '1.1.1'
+$script:DataDir               = Join-Path $env:USERPROFILE 'WindowsHero'
+$script:ProtectedDir          = Join-Path $env:ProgramFiles 'WindowsHero'
+$script:ProtectedBackupDir    = Join-Path $script:ProtectedDir 'backups'
+$script:ProtectedOcScript     = Join-Path $script:ProtectedDir 'Apply_GPU_OC_AtLogon.ps1'
+$script:ProtectedBackupPath   = Join-Path $script:ProtectedBackupDir 'baseline_backup.json'
+$script:ProtectedDefTrackPath = Join-Path $script:ProtectedBackupDir 'defender_added.json'
+$script:ProtectedDrsBakDir    = Join-Path $script:ProtectedBackupDir 'nvidia_drs_backup'
+$script:BackupPath            = $script:ProtectedBackupPath
+$script:DrsBakDir             = $script:ProtectedDrsBakDir
+$script:LogPath               = Join-Path $script:DataDir 'windowshero.log'
+$script:OcTaskName            = 'WindowsHero_Apply_GPU_OC_AtLogon'
 
 if (-not (Test-Path $script:DataDir)) {
     New-Item -Path $script:DataDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null
+}
+
+function Set-WindowsHeroAdminOnlyAcl {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$IsDirectory
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return $false }
+    # Never follow or trust symlinks / junctions / reparse points
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to modify reparse point / symlink: $Path"
+    }
+    $sidSystem = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')      # NT AUTHORITY\SYSTEM
+    $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')  # BUILTIN\Administrators
+    $sidUsers  = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')  # BUILTIN\Users
+
+    $acl = if ($IsDirectory) {
+        New-Object System.Security.AccessControl.DirectorySecurity
+    } else {
+        New-Object System.Security.AccessControl.FileSecurity
+    }
+    try { $acl.SetOwner($sidAdmins) } catch {}
+    $acl.SetAccessRuleProtection($true, $false)
+
+    $inheritFlags = if ($IsDirectory) {
+        [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    } else {
+        [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    $propFlags = [System.Security.AccessControl.PropagationFlags]::None
+    $allow     = [System.Security.AccessControl.AccessControlType]::Allow
+
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidSystem, [System.Security.AccessControl.FileSystemRights]::FullControl,    $inheritFlags, $propFlags, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidAdmins, [System.Security.AccessControl.FileSystemRights]::FullControl,    $inheritFlags, $propFlags, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sidUsers,  [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inheritFlags, $propFlags, $allow)))
+
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+    return $true
+}
+
+function Initialize-WindowsHeroProtectedDir {
+    param([switch]$IncludeBackups)
+    $dirs = @($script:ProtectedDir)
+    if ($IncludeBackups) { $dirs += $script:ProtectedBackupDir }
+    foreach ($d in $dirs) {
+        if (Test-Path -LiteralPath $d) {
+            $it = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
+            if ($it -and (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "Security abort: '$d' is a reparse point / symlink."
+            }
+        } else {
+            New-Item -Path $d -ItemType Directory -Force -ErrorAction Stop | Out-Null
+        }
+        $null = Set-WindowsHeroAdminOnlyAcl -Path $d -IsDirectory
+    }
+    return $true
+}
+
+function Get-WindowsHeroBackupPath {
+    if (Test-Path -LiteralPath $script:ProtectedBackupPath) { return $script:ProtectedBackupPath }
+    $legacyBak = Join-Path $script:DataDir 'baseline_backup.json'
+    if (Test-Path -LiteralPath $legacyBak) { return $legacyBak }
+    return $script:ProtectedBackupPath
+}
+
+function Get-WindowsHeroDrsBackupDir {
+    if (Test-Path -LiteralPath $script:ProtectedDrsBakDir) { return $script:ProtectedDrsBakDir }
+    $legacyDrs = Join-Path $script:DataDir 'nvidia_drs_backup'
+    if (Test-Path -LiteralPath $legacyDrs) { return $legacyDrs }
+    return $script:ProtectedDrsBakDir
+}
+
+function Invoke-RemediateLegacyUnsafeOcTasks {
+    param([object]$LogQueue = $null)
+    if (-not (Test-IsAdmin)) { return $false }
+    $remediated = $false
+    foreach ($tn in @('WindowsHero_Apply_GPU_OC_AtLogon', 'WinCS2Lab_Apply_GPU_OC_AtLogon')) {
+        $t = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+        if ($t) {
+            $argsJoined = (@($t.Actions | ForEach-Object { [string]$_.Arguments }) -join ' ')
+            $isSafeProtected = ($tn -eq 'WindowsHero_Apply_GPU_OC_AtLogon') -and ($argsJoined -match [regex]::Escape($script:ProtectedOcScript)) -and ($argsJoined -notmatch '\\Users\\|%USERPROFILE%')
+            if (-not $isSafeProtected) {
+                try {
+                    Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+                    $remediated = $true
+                    Write-AppLog "[SECURITY] Removed legacy user-writable scheduled task '$tn' (migrated to admin-only C:\Program Files\WindowsHero\)." $LogQueue
+                } catch {}
+            }
+        }
+    }
+    foreach ($oldScript in @(
+        (Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'Apply_GPU_OC_AtLogon.ps1'),
+        (Join-Path (Join-Path $env:USERPROFILE 'WinCS2Lab')   'Apply_GPU_OC_AtLogon.ps1')
+    )) {
+        if (Test-Path -LiteralPath $oldScript) {
+            try {
+                Remove-Item -LiteralPath $oldScript -Force -ErrorAction SilentlyContinue
+                $remediated = $true
+                Write-AppLog "[SECURITY] Deleted legacy user-writable GPU OC script: $oldScript" $LogQueue
+            } catch {}
+        }
+    }
+    return $remediated
 }
 
 #region --- Target Definitions (Services & Periodic CPU-Spike Scheduled Tasks) ---
@@ -2628,7 +2739,7 @@ function Get-SystemAuditSnapshot {
         VbsOn              = $vbsOn
         DefenderOn         = $defOn
         FaceitPresent      = [bool]$faceit
-        HasBackup          = (Test-Path (Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'baseline_backup.json'))
+        HasBackup          = (Test-Path -LiteralPath (Get-WindowsHeroBackupPath))
         IsOptimizedApplied = (Test-Path (Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'optimized_state.json'))
         FpsDrainAudit      = (Get-FpsDrainSoftwareAudit)
         Score              = $score
@@ -3151,10 +3262,16 @@ if ($running.Count -gt 0) {
 }
 
 function Invoke-ApplyNvidiaDrsCs2Profile([object]$LogQueue = $null) {
-    $drsBakDir = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'nvidia_drs_backup'
-    if (-not (Test-Path $drsBakDir)) {
+    $drsBakDir = if (Test-IsAdmin) {
+        $null = Initialize-WindowsHeroProtectedDir -IncludeBackups
+        $script:ProtectedDrsBakDir
+    } else {
+        Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'nvidia_drs_backup'
+    }
+    if (-not (Test-Path -LiteralPath $drsBakDir)) {
         New-Item -Path $drsBakDir -ItemType Directory -Force | Out-Null
         Copy-Item 'C:\ProgramData\NVIDIA Corporation\Drs\nvdrsdb*.bin' -Destination $drsBakDir -Force -ErrorAction SilentlyContinue
+        if (Test-IsAdmin) { try { $null = Set-WindowsHeroAdminOnlyAcl -Path $drsBakDir -IsDirectory } catch {} }
     }
     if (-not ('WindowsHeroNvDrs' -as [type])) {
         $code = @"
@@ -3299,30 +3416,51 @@ function Get-Win11PowerOverlay {
 }
 
 function Invoke-MigrateLegacyBaselines([object]$LogQueue = $null) {
-    # Auto-migrates any existing WinCS2Lab pre-tool baseline into %USERPROFILE%\WindowsHero\ so existing users NEVER lose their original snapshot!
-    $whDir = Join-Path $env:USERPROFILE 'WindowsHero'
-    $whBak = Join-Path $whDir 'baseline_backup.json'
-    if (Test-Path $whBak) { return $true }
+    # Auto-migrates any existing user-profile WindowsHero / WinCS2Lab baseline into admin-only C:\Program Files\WindowsHero\backups\
+    if (Test-Path -LiteralPath $script:ProtectedBackupPath) { return $true }
+    if (-not (Test-IsAdmin)) { return $false }
 
+    $whDir        = Join-Path $env:USERPROFILE 'WindowsHero'
+    $legacyWhBak  = Join-Path $whDir 'baseline_backup.json'
     $legacyCs2Dir = Join-Path $env:USERPROFILE 'WinCS2Lab'
     $legacyCs2Bak = Join-Path $legacyCs2Dir 'baseline_backup.json'
-    if (Test-Path $legacyCs2Bak) {
-        if (-not (Test-Path $whDir)) { New-Item -Path $whDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null }
+
+    $srcDir = $null
+    $srcBak = $null
+    if (Test-Path -LiteralPath $legacyWhBak) {
+        $srcDir = $whDir; $srcBak = $legacyWhBak
+    } elseif (Test-Path -LiteralPath $legacyCs2Bak) {
+        $srcDir = $legacyCs2Dir; $srcBak = $legacyCs2Bak
+    }
+
+    if ($srcBak) {
         try {
-            Copy-Item -Path $legacyCs2Bak -Destination $whBak -Force -ErrorAction Stop
-            try { [System.IO.File]::SetAttributes($whBak, [System.IO.FileAttributes]::ReadOnly) } catch {}
-            foreach ($subFile in @('defender_added.json')) {
-                $sf = Join-Path $legacyCs2Dir $subFile
-                if (Test-Path $sf) { Copy-Item -Path $sf -Destination (Join-Path $whDir $subFile) -Force -ErrorAction SilentlyContinue }
+            $null = Initialize-WindowsHeroProtectedDir -IncludeBackups
+            Copy-Item -LiteralPath $srcBak -Destination $script:ProtectedBackupPath -Force -ErrorAction Stop
+            $null = Set-WindowsHeroAdminOnlyAcl -Path $script:ProtectedBackupPath
+            try { [System.IO.File]::SetAttributes($script:ProtectedBackupPath, [System.IO.FileAttributes]::ReadOnly) } catch {}
+
+            $defSrc = Join-Path $srcDir 'defender_added.json'
+            if ((Test-Path -LiteralPath $defSrc) -and -not (Test-Path -LiteralPath $script:ProtectedDefTrackPath)) {
+                Copy-Item -LiteralPath $defSrc -Destination $script:ProtectedDefTrackPath -Force -ErrorAction SilentlyContinue
+                try { $null = Set-WindowsHeroAdminOnlyAcl -Path $script:ProtectedDefTrackPath } catch {}
             }
-            foreach ($subDir in @('nvidia_drs_backup','cs2_config_backup','cs2_url_backup')) {
-                $sd = Join-Path $legacyCs2Dir $subDir
-                $dd = Join-Path $whDir $subDir
-                if ((Test-Path $sd) -and -not (Test-Path $dd)) {
-                    Copy-Item -Path $sd -Destination $dd -Recurse -Force -ErrorAction SilentlyContinue
+            $drsSrc = Join-Path $srcDir 'nvidia_drs_backup'
+            if ((Test-Path -LiteralPath $drsSrc) -and -not (Test-Path -LiteralPath $script:ProtectedDrsBakDir)) {
+                Copy-Item -LiteralPath $drsSrc -Destination $script:ProtectedDrsBakDir -Recurse -Force -ErrorAction SilentlyContinue
+                try { $null = Set-WindowsHeroAdminOnlyAcl -Path $script:ProtectedDrsBakDir -IsDirectory } catch {}
+            }
+            if ($srcDir -ieq $legacyCs2Dir) {
+                if (-not (Test-Path $whDir)) { New-Item -Path $whDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null }
+                foreach ($subDir in @('cs2_config_backup','cs2_url_backup')) {
+                    $sd = Join-Path $legacyCs2Dir $subDir
+                    $dd = Join-Path $whDir $subDir
+                    if ((Test-Path $sd) -and -not (Test-Path $dd)) {
+                        Copy-Item -Path $sd -Destination $dd -Recurse -Force -ErrorAction SilentlyContinue
+                    }
                 }
             }
-            Write-AppLog "[MIGRATED] Preserved original pre-tool baseline from WinCS2Lab into $whBak (locked ReadOnly)." $LogQueue
+            Write-AppLog "[SECURITY] Migrated original baseline backup into admin-only $script:ProtectedBackupPath (locked ReadOnly + Admin-only ACL)." $LogQueue
             return $true
         } catch {}
     }
@@ -3333,8 +3471,13 @@ function Save-BaselineOnce([object]$LogQueue = $null) {
     $dataDir = Join-Path $env:USERPROFILE 'WindowsHero'
     if (-not (Test-Path $dataDir)) { New-Item -Path $dataDir -ItemType Directory -Force | Out-Null }
     $null = Invoke-MigrateLegacyBaselines -LogQueue $LogQueue
-    $bakPath = Join-Path $dataDir 'baseline_backup.json'
-    if (Test-Path $bakPath) {
+    $bakPath = if (Test-IsAdmin) {
+        $null = Initialize-WindowsHeroProtectedDir -IncludeBackups
+        $script:ProtectedBackupPath
+    } else {
+        Join-Path $dataDir 'baseline_backup.json'
+    }
+    if (Test-Path -LiteralPath $bakPath) {
         Write-AppLog "Original baseline already preserved at $bakPath" $LogQueue
         return $bakPath
     }
@@ -3754,17 +3897,19 @@ function Save-BaselineOnce([object]$LogQueue = $null) {
         } catch {}
     }
 
-    # Backup original NVIDIA DRS profile database once (before any game DRS edit)
-    $drsBakDir = Join-Path $dataDir 'nvidia_drs_backup'
-    if (-not (Test-Path $drsBakDir) -and (Test-Path 'C:\ProgramData\NVIDIA Corporation\Drs')) {
+    # Backup original NVIDIA DRS profile database once (before any game DRS edit) inside admin-only folder
+    $drsBakDir = if (Test-IsAdmin) { $script:ProtectedDrsBakDir } else { Join-Path $dataDir 'nvidia_drs_backup' }
+    if (-not (Test-Path -LiteralPath $drsBakDir) -and (Test-Path 'C:\ProgramData\NVIDIA Corporation\Drs')) {
         New-Item -Path $drsBakDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null
         Copy-Item 'C:\ProgramData\NVIDIA Corporation\Drs\nvdrsdb*.bin' -Destination $drsBakDir -Force -ErrorAction SilentlyContinue
+        if (Test-IsAdmin) { try { $null = Set-WindowsHeroAdminOnlyAcl -Path $drsBakDir -IsDirectory } catch {} }
     }
 
     $backup | ConvertTo-Json -Depth 6 | Set-Content -Path $bakPath -Encoding UTF8
-    # Lock as Read-Only so repeated 1-Click Optimize or Factory Revert clicks can NEVER overwrite the user's true pre-tool baseline
+    # Lock with admin-only ACL + ReadOnly so unprivileged processes and repeated runs can NEVER tamper with or overwrite the original baseline
+    if (Test-IsAdmin) { try { $null = Set-WindowsHeroAdminOnlyAcl -Path $bakPath } catch {} }
     try { [System.IO.File]::SetAttributes($bakPath, [System.IO.FileAttributes]::ReadOnly) } catch {}
-    Write-AppLog "[LOCKED] Saved immutable original pre-tool baseline snapshot to $bakPath (never overwritten)." $LogQueue
+    Write-AppLog "[LOCKED] Saved immutable admin-protected baseline snapshot to $bakPath (never overwritten)." $LogQueue
     return $bakPath
 }
 
@@ -4017,9 +4162,6 @@ public static class WindowsHeroMouseApi {
         $dmPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata'
         if (-not (Test-Path $dmPath)) { New-Item -Path $dmPath -Force | Out-Null }
         Set-ItemProperty -Path $dmPath -Name 'PreventDeviceMetadataFromNetwork' -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
-        $blPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker'
-        if (-not (Test-Path $blPath)) { New-Item -Path $blPath -Force | Out-Null }
-        Set-ItemProperty -Path $blPath -Name 'PreventDeviceEncryption' -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
         $cdmPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
         if (Test-Path $cdmPath) {
             Set-ItemProperty -Path $cdmPath -Name 'ContentDeliveryAllowed' -Value 0 -Type DWord -Force
@@ -4166,18 +4308,27 @@ public static class WindowsHeroMouseApi {
             }
         }
 
-        # Targeted Defender Exclusions (Real-Time Protection remains 100% ON; tracked in separate writable defender_added.json so baseline_backup.json stays immutable ReadOnly)
-        $defTrackPath = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'defender_added.json'
+        # Targeted Defender Exclusions (Real-Time Protection remains 100% ON; tracked in admin-only defender_added.json; full paths only - never bare process names!)
+        $null = Initialize-WindowsHeroProtectedDir -IncludeBackups
+        $defTrackPath = $script:ProtectedDefTrackPath
+        $legacyDefTrackPath = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'defender_added.json'
         $addedPaths = @()
         $addedProcs = @()
-        if (Test-Path $defTrackPath) {
-            try {
-                $dt = Get-Content -Path $defTrackPath -Raw | ConvertFrom-Json
-                if ($dt.AddedDefenderPaths)     { $addedPaths += @($dt.AddedDefenderPaths) }
-                if ($dt.AddedDefenderProcesses) { $addedProcs += @($dt.AddedDefenderProcesses) }
-            } catch {}
+        foreach ($candDef in @($defTrackPath, $legacyDefTrackPath)) {
+            if (Test-Path -LiteralPath $candDef) {
+                try {
+                    $dt = Get-Content -LiteralPath $candDef -Raw | ConvertFrom-Json
+                    if ($dt.AddedDefenderPaths)     { $addedPaths += @($dt.AddedDefenderPaths) }
+                    if ($dt.AddedDefenderProcesses) { $addedProcs += @($dt.AddedDefenderProcesses) }
+                } catch {}
+            }
         }
         $curPref = try { Get-MpPreference -ErrorAction SilentlyContinue } catch { $null }
+        # Upgrade hardening: replace overly broad legacy bare 'cs2.exe' process exclusion with verified full executable path only
+        if ($addedProcs -contains 'cs2.exe') {
+            try { Remove-MpPreference -ExclusionProcess 'cs2.exe' -ErrorAction SilentlyContinue } catch {}
+            $addedProcs = @($addedProcs | Where-Object { $_ -ine 'cs2.exe' })
+        }
         $defPaths = @()
         if ($cs2.Cs2Dir -and (Test-Path $cs2.Cs2Dir)) { $defPaths += $cs2.Cs2Dir }
         foreach ($dg in $snap.DetectedGames) {
@@ -4189,15 +4340,18 @@ public static class WindowsHeroMouseApi {
                 try { Add-MpPreference -ExclusionPath $dp -ErrorAction Stop; $addedPaths += $dp } catch {}
             }
         }
-        if ($curPref -and ($curPref.ExclusionProcess -notcontains 'cs2.exe')) {
-            try { Add-MpPreference -ExclusionProcess 'cs2.exe' -ErrorAction Stop; $addedProcs += 'cs2.exe' } catch {}
+        if ($cs2.Cs2Exe -and (Test-Path -LiteralPath $cs2.Cs2Exe) -and $curPref -and ($curPref.ExclusionProcess -notcontains $cs2.Cs2Exe)) {
+            try { Add-MpPreference -ExclusionProcess $cs2.Cs2Exe -ErrorAction Stop; $addedProcs += $cs2.Cs2Exe } catch {}
         }
         $defRecord = [ordered]@{
             AddedDefenderPaths     = @($addedPaths | Select-Object -Unique)
             AddedDefenderProcesses = @($addedProcs | Select-Object -Unique)
         }
-        try { $defRecord | ConvertTo-Json -Depth 4 | Set-Content -Path $defTrackPath -Encoding UTF8 -Force } catch {}
-        Write-AppLog "[OK] Hibernate OFF, EnableSuperfetch=0, RAM/Kernel/MMCSS tuned, PCIe MSI Mode (GPU/USB/NIC/Audio) updated ($msiUpdated), CS2 Defender exclusions verified (RTP stays ON)." $LogQueue
+        try {
+            $defRecord | ConvertTo-Json -Depth 4 | Set-Content -Path $defTrackPath -Encoding UTF8 -Force
+            $null = Set-WindowsHeroAdminOnlyAcl -Path $defTrackPath
+        } catch {}
+        Write-AppLog "[OK] Hibernate OFF, EnableSuperfetch=0, RAM/Kernel/MMCSS tuned, PCIe MSI Mode (GPU/USB/NIC/Audio) updated ($msiUpdated), full-path Defender exclusions verified (RTP stays ON)." $LogQueue
     } else {
         Write-AppLog "--- [3/6] RAM, Kernel, MMCSS & Audio MSI (skipped by Customize) ---" $LogQueue
     }
@@ -4538,13 +4692,14 @@ function Invoke-FactoryRevertAction([object]$LogQueue = $null) {
     }
 
     Write-AppLog "=== Starting 1-Click Full Factory Revert ===" $LogQueue
+    $null = Invoke-RemediateLegacyUnsafeOcTasks -LogQueue $LogQueue
     $null = Invoke-MigrateLegacyBaselines -LogQueue $LogQueue
-    $bakPath = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'baseline_backup.json'
+    $bakPath = Get-WindowsHeroBackupPath
 
     # Always revert GPU OC to stock if supported or logon task exists (cross-vendor safe!)
     $null = Invoke-RevertGpuOverclockAction -LogQueue $LogQueue -QuietIfMissing
 
-    if (-not (Test-Path $bakPath)) {
+    if (-not (Test-Path -LiteralPath $bakPath)) {
         netsh int tcp set supplemental Template=Internet CongestionProvider=cubic 2>$null | Out-Null
         netsh int tcp set supplemental Template=InternetCustom CongestionProvider=cubic 2>$null | Out-Null
         netsh int tcp set global ecncapability=disabled 2>$null | Out-Null
@@ -4557,13 +4712,14 @@ function Invoke-FactoryRevertAction([object]$LogQueue = $null) {
         return "[OK] Restored default Windows TCP/UDP stack."
     }
 
-    $bak = Get-Content -Path $bakPath -Raw | ConvertFrom-Json
+    $bak = Get-Content -LiteralPath $bakPath -Raw | ConvertFrom-Json
+    $guidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 
     # 1. Power plan, AC Subsettings (active + Balanced) & Windows 11 Power Mode Overlay
     $restorePwrAc = {
         param($pa, $fallbackGuid)
         if (-not $pa) { return }
-        $sg = if ($pa.SchemeGuid) { $pa.SchemeGuid } elseif ($fallbackGuid) { $fallbackGuid } else { 'SCHEME_CURRENT' }
+        $sg = if ($pa.SchemeGuid -and ([string]$pa.SchemeGuid -match $guidRx)) { [string]$pa.SchemeGuid } elseif ($fallbackGuid -and ([string]$fallbackGuid -match $guidRx)) { [string]$fallbackGuid } else { 'SCHEME_CURRENT' }
         if ($null -ne $pa.DiskIdleAc)         { powercfg /setacvalueindex $sg 0012ee47-9041-4b5d-9b77-535fba8b1442 6738e2c4-e8a5-4a42-b16a-e040e769756e ([int]$pa.DiskIdleAc) 2>$null }
         if ($null -ne $pa.NvmePrimaryAc)      { powercfg /setacvalueindex $sg 0012ee47-9041-4b5d-9b77-535fba8b1442 d639518a-e56d-4345-8af2-b9f32fb26109 ([int]$pa.NvmePrimaryAc) 2>$null }
         if ($null -ne $pa.NvmeSecondAc)       { powercfg /setacvalueindex $sg 0012ee47-9041-4b5d-9b77-535fba8b1442 d3d55efd-c1ff-424e-9dc3-441be7833010 ([int]$pa.NvmeSecondAc) 2>$null }
@@ -4577,17 +4733,20 @@ function Invoke-FactoryRevertAction([object]$LogQueue = $null) {
     }
     if ($bak.PowerAcSettings)    { & $restorePwrAc $bak.PowerAcSettings $bak.PreviousPowerPlanGuid }
     if ($bak.BalancedAcSettings) { & $restorePwrAc $bak.BalancedAcSettings '381b4222-f694-41f0-9685-ff5bb260df2e' }
-    if ($bak.PreviousPowerPlanGuid) {
-        powercfg /setactive $bak.PreviousPowerPlanGuid 2>$null | Out-Null
+    if ($bak.PreviousPowerPlanGuid -and ([string]$bak.PreviousPowerPlanGuid -match $guidRx)) {
+        powercfg /setactive ([string]$bak.PreviousPowerPlanGuid) 2>$null | Out-Null
     }
-    if ($bak.PreviousPowerOverlayGuid) {
-        Set-Win11PowerOverlay $bak.PreviousPowerOverlayGuid
+    if ($bak.PreviousPowerOverlayGuid -and ([string]$bak.PreviousPowerOverlayGuid -match $guidRx)) {
+        Set-Win11PowerOverlay ([string]$bak.PreviousPowerOverlayGuid)
     }
-    # 2. Services (including DelayedAutoStart & per-user CDPUserSvc template)
+    # 2. Services (strictly allowlisted to WindowsHero-managed services + DelayedAutoStart & CDPUserSvc template)
+    $allowedSvcNames = @((Get-WindowsHeroServiceTargets -WiredOnlyNoWifi $true -HasPhysicalPrinter $false -OsDriveIsSsd $true).Keys)
     if ($bak.Services) {
         foreach ($prop in $bak.Services.PSObject.Properties) {
-            $mode = $prop.Value.StartMode
+            if ($allowedSvcNames -notcontains $prop.Name) { continue }
+            $mode = [string]$prop.Value.StartMode
             if ($mode -eq 'Auto') { $mode = 'Automatic' }
+            if ($mode -notin @('Automatic','Manual','Disabled')) { continue }
             try { Set-Service -Name $prop.Name -StartupType $mode -ErrorAction SilentlyContinue } catch {}
             if (($prop.Value.PSObject.Properties.Name -contains 'DelayedAutoStart') -and [bool]$prop.Value.DelayedAutoStart) {
                 sc.exe config $prop.Name start= delayed-auto 2>$null | Out-Null
@@ -4603,11 +4762,15 @@ function Invoke-FactoryRevertAction([object]$LogQueue = $null) {
             if (Test-Path $instReg) { Set-ItemProperty -Path $instReg -Name 'Start' -Value $origCdpStart -Type DWord -Force -ErrorAction SilentlyContinue }
         }
     }
-    # 3. Tasks
+    # 3. Tasks (strictly allowlisted to WindowsHero-managed scheduled tasks)
+    $allowedTaskSet = @{}
+    foreach ($at in (Get-WindowsHeroTaskTargets)) { $allowedTaskSet[($at.Path + $at.Name)] = $true }
     if ($bak.ScheduledTasks) {
         foreach ($t in $bak.ScheduledTasks) {
+            $tk = ([string]$t.Path) + ([string]$t.Name)
+            if (-not $allowedTaskSet.ContainsKey($tk)) { continue }
             if ($t.State -ne 'Disabled') {
-                Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null
+                Enable-ScheduledTask -TaskPath ([string]$t.Path) -TaskName ([string]$t.Name) -ErrorAction SilentlyContinue | Out-Null
             }
         }
     }
@@ -4619,36 +4782,40 @@ function Invoke-FactoryRevertAction([object]$LogQueue = $null) {
             if ($dev) { try { Set-CimInstance -InputObject $dev -Property @{ Enable = [bool]$u.Enable } -ErrorAction SilentlyContinue } catch {} }
         }
     }
-    # 5. PCIe MSI Devices (GPU, USB xHCI, NIC & HD Audio - backward-compatible with older HdAudioMsi backups)
+    # 5. PCIe MSI Devices (strictly validated PCI MSI registry path only)
     $msiList = if ($bak.PciMsiDevices) { $bak.PciMsiDevices } else { $bak.HdAudioMsi }
+    $msiPathRx = '^HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\PCI\\[^\\]+\\[^\\]+\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties$'
     if ($msiList) {
         foreach ($m in $msiList) {
-            if (Test-Path $m.RegistryPath) {
-                if ($null -eq $m.MSISupported) { Remove-ItemProperty -Path $m.RegistryPath -Name 'MSISupported' -ErrorAction SilentlyContinue }
-                else { Set-ItemProperty -Path $m.RegistryPath -Name 'MSISupported' -Value ([int]$m.MSISupported) -Type DWord -ErrorAction SilentlyContinue }
+            $mpStr = [string]$m.RegistryPath
+            if (($mpStr -notmatch $msiPathRx) -or ($mpStr -match '\.\.')) { continue }
+            if (Test-Path -LiteralPath $mpStr) {
+                if ($null -eq $m.MSISupported) { Remove-ItemProperty -LiteralPath $mpStr -Name 'MSISupported' -ErrorAction SilentlyContinue }
+                elseif (([int]$m.MSISupported) -in @(0, 1)) { Set-ItemProperty -LiteralPath $mpStr -Name 'MSISupported' -Value ([int]$m.MSISupported) -Type DWord -ErrorAction SilentlyContinue }
             }
         }
     }
-    # 5b. Restore NVIDIA DRS Profile Backup (nvdrsdb*.bin) if saved before applying cs2.exe DRS tweaks
-    $drsBakDir = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'nvidia_drs_backup'
-    if ((Test-Path $drsBakDir) -and (Test-Path 'C:\ProgramData\NVIDIA Corporation\Drs')) {
-        $drsFiles = Get-ChildItem -Path $drsBakDir -Filter 'nvdrsdb*.bin' -ErrorAction SilentlyContinue
+    # 5b. Restore NVIDIA DRS Profile Backup (nvdrsdb*.bin) from admin-only backup dir
+    $drsBakDir = Get-WindowsHeroDrsBackupDir
+    if ((Test-Path -LiteralPath $drsBakDir) -and (Test-Path 'C:\ProgramData\NVIDIA Corporation\Drs')) {
+        $drsFiles = Get-ChildItem -LiteralPath $drsBakDir -Filter 'nvdrsdb*.bin' -ErrorAction SilentlyContinue
         if ($drsFiles) {
             Copy-Item -Path $drsFiles.FullName -Destination 'C:\ProgramData\NVIDIA Corporation\Drs\' -Force -ErrorAction SilentlyContinue
             Write-AppLog "[OK] Restored original NVIDIA DRS profile database." $LogQueue
         }
     }
-    # 6. Defender exclusions added by WindowsHero (reads both legacy baseline fields and writable defender_added.json)
+    # 6. Defender exclusions added by WindowsHero (prefers admin-only defender_added.json; also cleans legacy bare cs2.exe if recorded)
     $defPathsToRemove = @($bak.AddedDefenderPaths)
     $defProcsToRemove = @($bak.AddedDefenderProcesses)
-    $defTrackRev = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'defender_added.json'
-    if (Test-Path $defTrackRev) {
-        try {
-            $dtRev = Get-Content -Path $defTrackRev -Raw | ConvertFrom-Json
-            if ($dtRev.AddedDefenderPaths)     { $defPathsToRemove += @($dtRev.AddedDefenderPaths) }
-            if ($dtRev.AddedDefenderProcesses) { $defProcsToRemove += @($dtRev.AddedDefenderProcesses) }
-        } catch {}
-        Remove-Item -Path $defTrackRev -Force -ErrorAction SilentlyContinue
+    foreach ($defTrackRev in @($script:ProtectedDefTrackPath, (Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'defender_added.json'))) {
+        if (Test-Path -LiteralPath $defTrackRev) {
+            try {
+                $dtRev = Get-Content -LiteralPath $defTrackRev -Raw | ConvertFrom-Json
+                if ($dtRev.AddedDefenderPaths)     { $defPathsToRemove += @($dtRev.AddedDefenderPaths) }
+                if ($dtRev.AddedDefenderProcesses) { $defProcsToRemove += @($dtRev.AddedDefenderProcesses) }
+            } catch {}
+            Remove-Item -LiteralPath $defTrackRev -Force -ErrorAction SilentlyContinue
+        }
     }
     foreach ($dp in ($defPathsToRemove | Where-Object { $_ } | Select-Object -Unique)) { Remove-MpPreference -ExclusionPath $dp -ErrorAction SilentlyContinue }
     foreach ($pr in ($defProcsToRemove | Where-Object { $_ } | Select-Object -Unique)) { Remove-MpPreference -ExclusionProcess $pr -ErrorAction SilentlyContinue }
@@ -4793,16 +4960,21 @@ public static class WindowsHeroMouseApi {
             $layersRev = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers'
             if (Test-Path $layersRev) {
                 foreach ($glProp in $ks.GameAppCompatLayers.PSObject.Properties) {
+                    if (($glProp.Name -notmatch '^[A-Za-z]:\\.*\.exe$') -or ($glProp.Name -match '\.\.')) { continue }
                     if ($null -eq $glProp.Value) { Remove-ItemProperty -Path $layersRev -Name $glProp.Name -ErrorAction SilentlyContinue }
                     else { Set-ItemProperty -Path $layersRev -Name $glProp.Name -Value ([string]$glProp.Value) -Type String -Force -ErrorAction SilentlyContinue }
                 }
             }
         }
     }
-    # 8b. Restore Telemetry, AI/Recall, Search, GameDVR, Edge Background Policies & Steam WebView Settings
+    # 8b. Restore Telemetry, AI/Recall, Search, GameDVR, Edge Background Policies (strictly allowlisted) & Steam WebView Settings
     if ($bak.PolicySnapshot) {
+        $allowedPolSet = @{}
+        foreach ($ap in (Get-WindowsHeroPolicyTargets)) { $allowedPolSet[("$($ap.Path)|$($ap.Name)").ToLower()] = $true }
         foreach ($pt in $bak.PolicySnapshot) {
-            & $restoreDwSafe $pt.Path $pt.Name $pt.Value
+            $pk = ("$($pt.Path)|$($pt.Name)").ToLower()
+            if (-not $allowedPolSet.ContainsKey($pk)) { continue }
+            & $restoreDwSafe ([string]$pt.Path) ([string]$pt.Name) $pt.Value
         }
     }
     if ($bak.SteamSettings -and (Test-Path 'HKCU:\Software\Valve\Steam')) {
@@ -4822,27 +4994,29 @@ public static class WindowsHeroMouseApi {
     }
     if ($bak.GoogleUpdaterRun) {
         foreach ($gp in $bak.GoogleUpdaterRun.PSObject.Properties) {
+            if ($gp.Name -notlike 'GoogleUpdaterTaskUser*') { continue }
             Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $gp.Name -Value ([string]$gp.Value) -Type String -Force -ErrorAction SilentlyContinue
         }
     }
     if ($bak.GoogleUpdaterTasks) {
         foreach ($gt in $bak.GoogleUpdaterTasks) {
-            if ($gt.State -ne 'Disabled') { Enable-ScheduledTask -TaskPath $gt.Path -TaskName $gt.Name -ErrorAction SilentlyContinue | Out-Null }
+            if ([string]$gt.Path -ne '\GoogleUser\GoogleUpdater\') { continue }
+            if ($gt.State -ne 'Disabled') { Enable-ScheduledTask -TaskPath ([string]$gt.Path) -TaskName ([string]$gt.Name) -ErrorAction SilentlyContinue | Out-Null }
         }
     }
 
-    # 9. Network, Bindings, NIC Class & Exact DNS Restore
+    # 9. Network, Bindings, NIC Class & Exact DNS Restore (strictly allowlisted enums & registry paths)
     $net = $bak.Network
     if ($net) {
-        $c1  = if ($net.InternetCongestion)       { $net.InternetCongestion.ToLower() }       else { 'cubic' }
-        $c2  = if ($net.InternetCustomCongestion) { $net.InternetCustomCongestion.ToLower() } else { 'cubic' }
-        $at  = if ($net.AutoTuningLevel)          { $net.AutoTuningLevel.ToLower() }          else { 'normal' }
-        $ec  = if ($net.EcnCapability)            { $net.EcnCapability.ToLower() }            else { 'disabled' }
-        $pp  = if ($net.PacingProfile)            { $net.PacingProfile.ToLower() }            else { 'off' }
-        $rss = if ($net.TcpRss)                   { $net.TcpRss.ToLower() }                   else { 'enabled' }
-        $rsc = if ($net.TcpRsc)                   { $net.TcpRsc.ToLower() }                   else { 'enabled' }
-        $uro = if ($net.UdpUro)                   { $net.UdpUro.ToLower() }                   else { 'enabled' }
-        $uso = if ($net.UdpUso)                   { $net.UdpUso.ToLower() }                   else { 'enabled' }
+        $c1  = if ($net.InternetCongestion       -and ($net.InternetCongestion.ToLower()       -in @('cubic','bbr2','ctcp','newreno','dctcp'))) { $net.InternetCongestion.ToLower() }       else { 'cubic' }
+        $c2  = if ($net.InternetCustomCongestion -and ($net.InternetCustomCongestion.ToLower() -in @('cubic','bbr2','ctcp','newreno','dctcp'))) { $net.InternetCustomCongestion.ToLower() } else { 'cubic' }
+        $at  = if ($net.AutoTuningLevel          -and ($net.AutoTuningLevel.ToLower()          -in @('normal','disabled','highlyrestricted','restricted','experimental'))) { $net.AutoTuningLevel.ToLower() } else { 'normal' }
+        $ec  = if ($net.EcnCapability            -and ($net.EcnCapability.ToLower()            -in @('disabled','enabled','default','ect1'))) { $net.EcnCapability.ToLower() } else { 'disabled' }
+        $pp  = if ($net.PacingProfile            -and ($net.PacingProfile.ToLower()            -in @('off','always','initialwindow'))) { $net.PacingProfile.ToLower() } else { 'off' }
+        $rss = if ($net.TcpRss                   -and ($net.TcpRss.ToLower()                   -in @('enabled','disabled'))) { $net.TcpRss.ToLower() } else { 'enabled' }
+        $rsc = if ($net.TcpRsc                   -and ($net.TcpRsc.ToLower()                   -in @('enabled','disabled'))) { $net.TcpRsc.ToLower() } else { 'enabled' }
+        $uro = if ($net.UdpUro                   -and ($net.UdpUro.ToLower()                   -in @('enabled','disabled'))) { $net.UdpUro.ToLower() } else { 'enabled' }
+        $uso = if ($net.UdpUso                   -and ($net.UdpUso.ToLower()                   -in @('enabled','disabled'))) { $net.UdpUso.ToLower() } else { 'enabled' }
         netsh int tcp set supplemental Template=Internet CongestionProvider=$c1 2>$null | Out-Null
         netsh int tcp set supplemental Template=InternetCustom CongestionProvider=$c2 2>$null | Out-Null
         netsh int tcp set global autotuninglevel=$at 2>$null | Out-Null
@@ -4857,19 +5031,19 @@ public static class WindowsHeroMouseApi {
         netsh int teredo set state default 2>$null | Out-Null
         netsh int isatap set state default 2>$null | Out-Null
         netsh int 6to4 set state default 2>$null | Out-Null
-        $pcf = if ($net.PacketCoalescingFilter) { [string]$net.PacketCoalescingFilter } else { 'Enabled' }
+        $pcf = if ($net.PacketCoalescingFilter -and ([string]$net.PacketCoalescingFilter -in @('Enabled','Disabled'))) { [string]$net.PacketCoalescingFilter } else { 'Enabled' }
         Set-NetOffloadGlobalSetting -PacketCoalescingFilter $pcf -ErrorAction SilentlyContinue
 
-        if ($net.NicGuid) {
+        if ($net.NicGuid -and ([string]$net.NicGuid -match '^\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}$')) {
             & $restoreDwSafe "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($net.NicGuid)" 'TcpAckFrequency' $net.TcpAckFrequency
             & $restoreDwSafe "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($net.NicGuid)" 'TCPNoDelay' $net.TCPNoDelay
             & $restoreDwSafe "HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_$($net.NicGuid)" 'NetbiosOptions' $net.NetbiosOptions
         }
-        if ($net.NicClassPath -and (Test-Path $net.NicClassPath)) {
-            & $restoreDwSafe  $net.NicClassPath 'PnPCapabilities' $net.PnPCapabilities
-            & $restoreStrSafe $net.NicClassPath 'PowerDownPll' $net.PowerDownPll
+        if ($net.NicClassPath -and ([string]$net.NicClassPath -match '^HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\\{4d36e972-e325-11ce-bfc1-08002be10318\}\\\d{4}$') -and (Test-Path -LiteralPath ([string]$net.NicClassPath))) {
+            & $restoreDwSafe  ([string]$net.NicClassPath) 'PnPCapabilities' $net.PnPCapabilities
+            & $restoreStrSafe ([string]$net.NicClassPath) 'PowerDownPll' $net.PowerDownPll
         }
-        if ($net.NicPnpId) {
+        if ($net.NicPnpId -and ([string]$net.NicPnpId -match '^PCI\\[^\\]+\\[^\\]+$') -and ([string]$net.NicPnpId -notmatch '\.\.')) {
             & $restoreDwSafe "HKLM:\SYSTEM\CurrentControlSet\Enum\$($net.NicPnpId)\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties" 'MSISupported' $net.NicMsiSupported
             & $restoreDwSafe "HKLM:\SYSTEM\CurrentControlSet\Enum\$($net.NicPnpId)\Device Parameters\Interrupt Management\Affinity Policy" 'DevicePriority' $net.NicDevicePriority
         }
@@ -4915,10 +5089,10 @@ public static class WindowsHeroMouseApi {
     if ($bak.PSObject.Properties.Name -contains 'SteamRunValue') {
         & $restoreStrSafe $runPathRev 'Steam' $bak.SteamRunValue
     }
-    if (($bak.PSObject.Properties.Name -contains 'SteamProtoHklm') -and $bak.SteamProtoHklm -and (Test-Path 'HKLM:\SOFTWARE\Classes\steam\shell\open\command')) {
+    if (($bak.PSObject.Properties.Name -contains 'SteamProtoHklm') -and $bak.SteamProtoHklm -and ([string]$bak.SteamProtoHklm -match 'steam\.exe') -and (Test-Path 'HKLM:\SOFTWARE\Classes\steam\shell\open\command')) {
         Set-ItemProperty -Path 'HKLM:\SOFTWARE\Classes\steam\shell\open\command' -Name '(default)' -Value ([string]$bak.SteamProtoHklm) -Force -ErrorAction SilentlyContinue
     }
-    if (($bak.PSObject.Properties.Name -contains 'SteamProtoHkcu') -and $bak.SteamProtoHkcu -and (Test-Path 'HKCU:\Software\Classes\steam\shell\open\command')) {
+    if (($bak.PSObject.Properties.Name -contains 'SteamProtoHkcu') -and $bak.SteamProtoHkcu -and ([string]$bak.SteamProtoHkcu -match 'steam\.exe') -and (Test-Path 'HKCU:\Software\Classes\steam\shell\open\command')) {
         Set-ItemProperty -Path 'HKCU:\Software\Classes\steam\shell\open\command' -Name '(default)' -Value ([string]$bak.SteamProtoHkcu) -Force -ErrorAction SilentlyContinue
     }
     $helperPs1Rev = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'Launch_Steam_NoCore0.ps1'
@@ -4980,7 +5154,7 @@ function Invoke-RevertGameVideoConfigsAction([object]$LogQueue = $null) {
     # Keeps ALL Windows 11, Network/BBRv2, Services, Privacy & GPU Auto-OC optimizations 100% intact!
     Write-AppLog "=== Restoring CS2 & Competitive FPS Video/Launch Configs Only ===" $LogQueue
     $dataDir = Join-Path $env:USERPROFILE 'WindowsHero'
-    $bakPath = Join-Path $dataDir 'baseline_backup.json'
+    $bakPath = Get-WindowsHeroBackupPath
     $restoredFiles = 0
     $restoredReg   = 0
 
@@ -5083,9 +5257,9 @@ function Invoke-RevertGameVideoConfigsAction([object]$LogQueue = $null) {
 
     # 3. Restore NVIDIA DRS game profile database backup if present (Admin)
     if (Test-IsAdmin) {
-        $drsBakDir = Join-Path $dataDir 'nvidia_drs_backup'
-        if ((Test-Path $drsBakDir) -and (Test-Path 'C:\ProgramData\NVIDIA Corporation\Drs')) {
-            $drsFiles = Get-ChildItem -Path $drsBakDir -Filter 'nvdrsdb*.bin' -ErrorAction SilentlyContinue
+        $drsBakDir = Get-WindowsHeroDrsBackupDir
+        if ((Test-Path -LiteralPath $drsBakDir) -and (Test-Path 'C:\ProgramData\NVIDIA Corporation\Drs')) {
+            $drsFiles = Get-ChildItem -LiteralPath $drsBakDir -Filter 'nvdrsdb*.bin' -ErrorAction SilentlyContinue
             if ($drsFiles) {
                 Copy-Item -Path $drsFiles.FullName -Destination 'C:\ProgramData\NVIDIA Corporation\Drs\' -Force -ErrorAction SilentlyContinue
                 $restoredReg++
@@ -5120,6 +5294,7 @@ function Clear-AfterburnerAutoStart {
     foreach ($oldT in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match '^(MSIAfterburner|Apply_RTX.*_OC_AtLogon|WinCS2Lab_Apply_GPU_OC_AtLogon)$' })) {
         Unregister-ScheduledTask -TaskName $oldT.TaskName -Confirm:$false -ErrorAction SilentlyContinue
     }
+    $null = Invoke-RemediateLegacyUnsafeOcTasks
 }
 
 function Invoke-ApplyNvmlGpuOc {
@@ -5286,10 +5461,12 @@ function Invoke-SmartNvidiaOverclockAction {
     # Always ensure MSI Afterburner & RTSS are NOT running and NEVER auto-start with Windows
     Clear-AfterburnerAutoStart
 
+    # Always remove any legacy user-writable OC task/script before registering the admin-protected task
+    $null = Invoke-RemediateLegacyUnsafeOcTasks -LogQueue $LogQueue
+
     $taskName = 'WindowsHero_Apply_GPU_OC_AtLogon'
-    $dataDir  = Join-Path $env:USERPROFILE 'WindowsHero'
-    if (-not (Test-Path $dataDir)) { New-Item -Path $dataDir -ItemType Directory -Force | Out-Null }
-    $logonPs1 = Join-Path $dataDir 'Apply_GPU_OC_AtLogon.ps1'
+    $null = Initialize-WindowsHeroProtectedDir
+    $logonPs1 = $script:ProtectedOcScript
 
     # 1. PRIMARY ENGINE: Direct Native NVIDIA Driver NVML API (ZERO MSI Afterburner install, ZERO tray app, ZERO startup flash!)
     $nvRes = Invoke-ApplyNvmlGpuOc -CoreMHz ([int]$prof.CoreMHz) -MemMHz ([int]$prof.MemMHz) -PowerLimitPct ([int]$prof.PowerLimit)
@@ -5358,7 +5535,14 @@ public static class WindowsHeroBootNvml {
 '@
             $sq = [char]39
             $nvScript = "`$ErrorActionPreference = 'SilentlyContinue'`r`nStart-Sleep -Seconds 6`r`nAdd-Type -TypeDefinition @" + $sq + "`r`n" + $nvBootCs + "`r`n" + $sq + "@`r`n[WindowsHeroBootNvml]::Run($([int]$prof.CoreMHz), $([int]$prof.MemMHz), $([int]$prof.PowerLimit))`r`n"
-            Set-Content -Path $logonPs1 -Value $nvScript -Encoding ASCII -Force
+            if (Test-Path -LiteralPath $logonPs1) {
+                $oldIt = Get-Item -LiteralPath $logonPs1 -Force -ErrorAction SilentlyContinue
+                if ($oldIt -and (($oldIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    throw "Security abort: '$logonPs1' is a reparse point / symlink."
+                }
+            }
+            Set-Content -LiteralPath $logonPs1 -Value $nvScript -Encoding ASCII -Force
+            $null = Set-WindowsHeroAdminOnlyAcl -Path $logonPs1
             $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$logonPs1`""
             $trigBoot  = New-ScheduledTaskTrigger -AtStartup
             $trigLogon = New-ScheduledTaskTrigger -AtLogOn
@@ -5370,7 +5554,7 @@ public static class WindowsHeroBootNvml {
                 New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
             }
             Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigBoot, $trigLogon) -Principal $principal -Settings $settings -Force | Out-Null
-            Write-AppLog "[OK] Registered silent SYSTEM startup task '$taskName' (persistent across reboots via native NVML; MSI Afterburner NEVER opens!)." $LogQueue
+            Write-AppLog "[OK] Registered admin-locked SYSTEM startup task '$taskName' -> $logonPs1 (persistent across reboots via native NVML; zero user write access)." $LogQueue
         }
 
         $after = Get-NvidiaGpuInfo
@@ -5427,13 +5611,19 @@ public static class WindowsHeroBootNvml {
     Start-Sleep -Seconds 6
     Clear-AfterburnerAutoStart
     if ($PersistAtLogon) {
-        $logonBody = "`$ErrorActionPreference='SilentlyContinue'; Start-Sleep -Seconds 5; if(Test-Path '$abExe'){ Start-Process -FilePath '$abExe' -ArgumentList '-Profile1 -m' -WindowStyle Hidden; Start-Sleep -Seconds 6; Get-Process MSIAfterburner,RTSS | Stop-Process -Force }"
-        Set-Content -Path $logonPs1 -Value $logonBody -Encoding ASCII -Force
-        $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$logonPs1`""
-        $trigger   = New-ScheduledTaskTrigger -AtLogOn
-        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        $abSafeDir = ($abExe -like "$env:ProgramFiles\*") -or ($abExe -like "${env:ProgramFiles(x86)}\*")
+        if ($abSafeDir) {
+            $logonBody = "`$ErrorActionPreference='SilentlyContinue'; Start-Sleep -Seconds 5; if(Test-Path -LiteralPath '$abExe'){ Start-Process -FilePath '$abExe' -ArgumentList '-Profile1 -m' -WindowStyle Hidden; Start-Sleep -Seconds 6; Get-Process MSIAfterburner,RTSS | Stop-Process -Force }"
+            Set-Content -LiteralPath $logonPs1 -Value $logonBody -Encoding ASCII -Force
+            $null = Set-WindowsHeroAdminOnlyAcl -Path $logonPs1
+            $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$logonPs1`""
+            $trigger   = New-ScheduledTaskTrigger -AtLogOn
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+            $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+            Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        } else {
+            Write-AppLog "[SECURITY] Skipped elevated logon task for Afterburner because '$abExe' is outside Program Files." $LogQueue
+        }
     }
     return "[OK] Applied +$($prof.CoreMHz) Core / +$($prof.MemMHz) Mem / $($prof.PowerLimit)% PL on $($prof.MatchedModel) (Afterburner closed & auto-start removed)!"
 }
@@ -5463,21 +5653,35 @@ function Invoke-SmartGpuOverclockAction {
         if ($adlxRes.Success) {
             Write-AppLog "[OK] Applied natively via AMD ADLX (amdadlx64.dll): CoreMax=$($adlxRes.CoreMHz) MHz | VRAM=$($adlxRes.MemMHz) MHz | PL=+$($adlxRes.PlPct)% (Zero Afterburner!)." $LogQueue
             if ($PersistAtLogon) {
+                $null = Invoke-RemediateLegacyUnsafeOcTasks -LogQueue $LogQueue
                 $taskName = 'WindowsHero_Apply_GPU_OC_AtLogon'
-                $dataDir  = Join-Path $env:USERPROFILE 'WindowsHero'
-                if (-not (Test-Path $dataDir)) { New-Item -Path $dataDir -ItemType Directory -Force | Out-Null }
-                $logonPs1 = Join-Path $dataDir 'Apply_GPU_OC_AtLogon.ps1'
+                $null = Initialize-WindowsHeroProtectedDir
+                $logonPs1 = $script:ProtectedOcScript
                 $xmlPath = Export-AmdAdrenalinProfileXml -Profile $prof -GpuName $gpu.Name
-                $bootCmd = "`$ErrorActionPreference='SilentlyContinue'; Start-Sleep -Seconds 8; if (Test-Path '$PSCommandPath') { & '$PSCommandPath' -ApplyGpuOC | Out-Null }"
-                Set-Content -Path $logonPs1 -Value $bootCmd -Encoding ASCII -Force -ErrorAction SilentlyContinue
-                if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+                $adlxBootCs = Initialize-AdlxApi -ReturnSource
+                if ($adlxBootCs) {
+                    $sq = [char]39
+                    $adlxBootScript = "`$ErrorActionPreference = 'SilentlyContinue'`r`nStart-Sleep -Seconds 8`r`nAdd-Type -TypeDefinition @" + $sq + "`r`n" + $adlxBootCs + "`r`n" + $sq + "@ -Language CSharp`r`n`$null = [WindowsHeroAdlx]::ApplyTuning($([int]$prof.CoreMHz), $([int]$prof.MemMHz), $([int]$prof.FastTiming), $([int]$prof.PowerLimitPct), `$false)`r`n"
+                    if (Test-Path -LiteralPath $logonPs1) {
+                        $oldIt = Get-Item -LiteralPath $logonPs1 -Force -ErrorAction SilentlyContinue
+                        if ($oldIt -and (($oldIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                            throw "Security abort: '$logonPs1' is a reparse point / symlink."
+                        }
+                    }
+                    Set-Content -LiteralPath $logonPs1 -Value $adlxBootScript -Encoding ASCII -Force
+                    $null = Set-WindowsHeroAdminOnlyAcl -Path $logonPs1
                     $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$logonPs1`""
                     $trigBoot  = New-ScheduledTaskTrigger -AtStartup
                     $trigLogon = New-ScheduledTaskTrigger -AtLogOn
                     $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-                    $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+                    $isLapOc   = (Get-PlatformPowerProfile).IsLaptop
+                    $settings  = if ($isLapOc) {
+                        New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+                    } else {
+                        New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
+                    }
                     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigBoot, $trigLogon) -Principal $principal -Settings $settings -Force | Out-Null
-                    Write-AppLog "[OK] Registered persistent SYSTEM startup task '$taskName' (+ backup Adrenalin XML at $xmlPath)." $LogQueue
+                    Write-AppLog "[OK] Registered admin-locked SYSTEM startup task '$taskName' -> $logonPs1 (self-contained ADLX; zero user write access + backup Adrenalin XML at $xmlPath)." $LogQueue
                 }
             }
             return "[OK] Native AMD ADLX Auto-OC active (+$($prof.CoreMHz) Core / +$($prof.MemMHz) VRAM / +$($prof.PowerLimitPct)% PL)!"
@@ -5494,15 +5698,17 @@ function Invoke-SmartGpuOverclockAction {
 
 function Invoke-RevertGpuOverclockAction {
     param([object]$LogQueue = $null, [switch]$QuietIfMissing)
+    $null = Invoke-RemediateLegacyUnsafeOcTasks -LogQueue $LogQueue
     $gpu = Get-GpuInfo
     if ($gpu.IsAmd) {
         $taskName = 'WindowsHero_Apply_GPU_OC_AtLogon'
-        $logonPs1 = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'Apply_GPU_OC_AtLogon.ps1'
         if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             Write-AppLog "[OK] Removed persistent AMD GPU tuning startup task '$taskName'." $LogQueue
         }
-        if (Test-Path $logonPs1) { Remove-Item -Path $logonPs1 -Force -ErrorAction SilentlyContinue }
+        foreach ($ocFile in @($script:ProtectedOcScript, (Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'Apply_GPU_OC_AtLogon.ps1'))) {
+            if (Test-Path -LiteralPath $ocFile) { Remove-Item -LiteralPath $ocFile -Force -ErrorAction SilentlyContinue }
+        }
         if ($gpu.AdlxAvailable) {
             $res = Invoke-ApplyAdlxGpuOc -ResetToFactory
             if ($res.Success) {
@@ -5518,12 +5724,13 @@ function Invoke-RevertGpuOverclockAction {
 
 function Invoke-RevertNvidiaOverclockAction {
     param([object]$LogQueue = $null, [switch]$QuietIfMissing)
-    $taskName = 'WindowsHero_Apply_GPU_OC_AtLogon'
-    $logonPs1 = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'Apply_GPU_OC_AtLogon.ps1'
+    $taskName  = 'WindowsHero_Apply_GPU_OC_AtLogon'
+    $legacyPs1 = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'Apply_GPU_OC_AtLogon.ps1'
+    $hasOcFile = (Test-Path -LiteralPath $script:ProtectedOcScript) -or (Test-Path -LiteralPath $legacyPs1)
     $hasOcTask = [bool](Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
     $gpuCheck = Get-NvidiaGpuInfo
     # Cross-vendor safety guard: NEVER touch MSI Afterburner on AMD/Intel PCs unless our own OC task exists!
-    if (-not $gpuCheck.IsNvidia -and -not $hasOcTask -and -not (Test-Path $logonPs1)) {
+    if (-not $gpuCheck.IsNvidia -and -not $hasOcTask -and -not $hasOcFile) {
         if (-not $QuietIfMissing) { Write-AppLog "[SKIP] Non-NVIDIA GPU ($($gpuCheck.Vendor)) - skipped NVIDIA OC revert." $LogQueue }
         return "[INFO] Non-NVIDIA GPU; nothing to revert."
     }
@@ -5531,7 +5738,9 @@ function Invoke-RevertNvidiaOverclockAction {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-AppLog "[OK] Removed persistent GPU OC startup task '$taskName'." $LogQueue
     }
-    if (Test-Path $logonPs1) { Remove-Item -Path $logonPs1 -Force -ErrorAction SilentlyContinue }
+    foreach ($ocFile in @($script:ProtectedOcScript, $legacyPs1)) {
+        if (Test-Path -LiteralPath $ocFile) { Remove-Item -LiteralPath $ocFile -Force -ErrorAction SilentlyContinue }
+    }
     Clear-AfterburnerAutoStart
 
     if (-not $gpuCheck.IsNvidia) { return "[OK] Removed legacy OC task." }
@@ -8331,7 +8540,7 @@ $script:WpfXaml = @"
                                             ToolTip="All 15 default optimal modules are enabled; click to customize."/>
                                     <Button x:Name="BtnRevertAll" Grid.Column="2" Content="Restore All" Style="{StaticResource ActionBtn}"
                                             Height="30" Padding="8,0" FontSize="11.2" Foreground="#FBBF24" BorderBrush="#52401E"
-                                            ToolTip="Restores every Windows, service, task, hibernate, network &amp; GPU setting from baseline_backup.json"/>
+                                            ToolTip="Restores every modified Windows, service, task, Defender, network &amp; GPU setting from admin-locked baseline_backup.json (removed Store apps can be reinstalled from Microsoft Store)."/>
                                 </Grid>
                                 <TextBlock x:Name="LblActionHint" Text="Native GPU Auto-OC  |  Locked Baseline Backup  |  100% Reversible"
                                            Foreground="#71717A" FontSize="9.5" HorizontalAlignment="Center" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
@@ -9180,7 +9389,7 @@ $script:CustomizeXaml = @"
                     <TextBlock x:Name="SubCs2VideoOptimal" Text="Applies only when CS2 is installed (never touches Vanguard/EAC/BattlEye EXEs): FACEIT-safe High Priority (IFEO=3 + -high on 8C+/8P+), MSAA&lt;=2x, AO/VSync/FSR=OFF, HDR=Performance (switch back to Quality if grainy), Dynamic Shadows=All &amp; low-latency tick sleep when Reflex is ON." Style="{StaticResource OptSub}"/>
 
                     <CheckBox x:Name="OptCleanShell" Content="Clean Windows 11 Privacy &amp; Shell (115+ Policies), Steam WebView, AI/Recall &amp; Edge Bg Killer" Style="{StaticResource OptChk}"/>
-                    <TextBlock Text="Applies 115+ verified Win11 23H2/24H2/25H2 privacy, telemetry, Copilot/Recall/Click-to-Do/Notepad/Paint AI, Start/Taskbar/Lockscreen/Search/Input privacy &amp; Edge Bg policies + Steam WebView GPU/H264 off (keeps Shift+Tab, Clipboard &amp; Edge Passwords)." Style="{StaticResource OptSub}"/>
+                    <TextBlock Text="Applies 115+ verified Win11 23H2/24H2/25H2 privacy, telemetry, Copilot/Recall/Click-to-Do/Notepad/Paint AI, Start/Taskbar/Lockscreen/Search/Input privacy, Edge Bg &amp; per-user GoogleUpdater background task policies + Steam WebView GPU/H264 off (keeps Shift+Tab, Clipboard &amp; Edge Passwords)." Style="{StaticResource OptSub}"/>
 
                     <CheckBox x:Name="OptSafeDebloat" Content="Safe Bloatware (29 Apps) &amp; Windows Recall Cleanup" Style="{StaticResource OptChk}"/>
                     <TextBlock Text="Removes 29 safe consumer bloat apps (Bing/Copilot/GameAssist/Clipchamp/Solitaire/Cortana/DevHome/Journal/OfficeHub/PowerAutomate/ToDo/QuickAssist/Recall; keeps Store, Xbox, OneDrive, Outlook &amp; Photos safe)." Style="{StaticResource OptSub}"/>
@@ -10657,8 +10866,12 @@ function Start-WindowsHeroGui {
     $triggerScan = {
         & $runInBackground 'Scanning hardware, games, BIOS/RAM, and Windows 11 state...' {
             param($st)
-            $bakFile = Join-Path (Join-Path $env:USERPROFILE 'WindowsHero') 'baseline_backup.json'
-            if ((Test-IsAdmin) -and -not (Test-Path $bakFile)) {
+            if (Test-IsAdmin) {
+                $null = Invoke-RemediateLegacyUnsafeOcTasks -LogQueue $st.LogQueue
+                $null = Invoke-MigrateLegacyBaselines -LogQueue $st.LogQueue
+            }
+            $bakFile = Get-WindowsHeroBackupPath
+            if ((Test-IsAdmin) -and -not (Test-Path -LiteralPath $bakFile)) {
                 $null = Save-BaselineOnce -LogQueue $st.LogQueue
             }
             $st.Snapshot = Get-SystemAuditSnapshot
@@ -10666,10 +10879,10 @@ function Start-WindowsHeroGui {
             $bakInfo = if ($st.Snapshot.HasBackup) {
                 $dtStr = ''
                 try {
-                    $bObj = Get-Content -Path $bakFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+                    $bObj = Get-Content -LiteralPath $bakFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
                     if ($bObj -and $bObj.SavedAt) { $dtStr = " ($([DateTime]::Parse($bObj.SavedAt).ToString('yyyy-MM-dd HH:mm')))" }
                 } catch {}
-                "Original Pre-Tool Snapshot Locked$dtStr (Restore All always restores it)"
+                "Original Pre-Tool Snapshot Locked$dtStr (Restore All reverts all settings)"
             } else { 'Open as Admin to lock original pre-tool snapshot before any change' }
             $st.StatusMsg = "Ready. $bakInfo"
         } @($state)
@@ -10849,15 +11062,15 @@ function Start-WindowsHeroGui {
     $ctl.BtnRevertAll.Add_Click({
         if (-not (& $ensureAdminOrElevate)) { return }
         $snapDate = ''
-        $bakFileUi = Join-Path $script:DataDir 'baseline_backup.json'
-        if (Test-Path $bakFileUi) {
+        $bakFileUi = Get-WindowsHeroBackupPath
+        if (Test-Path -LiteralPath $bakFileUi) {
             try {
-                $bObjUi = Get-Content -Path $bakFileUi -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-                if ($bObjUi -and $bObjUi.SavedAt) { $snapDate = "`n`nLocked Pre-Tool Snapshot: $([DateTime]::Parse($bObjUi.SavedAt).ToString('yyyy-MM-dd HH:mm'))" }
+                $bObjUi = Get-Content -LiteralPath $bakFileUi -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+                if ($bObjUi -and $bObjUi.SavedAt) { $snapDate = "`n`nAdmin-Locked Pre-Tool Snapshot: $([DateTime]::Parse($bObjUi.SavedAt).ToString('yyyy-MM-dd HH:mm'))" }
             } catch {}
         }
         $ans = [Windows.MessageBox]::Show(
-            "Restore every Windows setting, service, scheduled task, hibernate state, network property, game profile, Steam shortcut, and GPU clock back to your ORIGINAL settings captured before WindowsHero made any changes?$snapDate`n`n(Your original snapshot stays locked read-only and is never overwritten by repeated optimizations.)",
+            "Restore every Windows setting, service, scheduled task, Defender exclusion, hibernate state, network property, game profile, Steam shortcut, and GPU clock back to your ORIGINAL settings captured before WindowsHero made any changes?$snapDate`n`n(Note: optional Microsoft Store bloat apps removed by Safe Debloat are not automatically reinstalled and can be reinstalled anytime from Microsoft Store.)",
             'WindowsHero - Confirm Restore All to Original Baseline',
             [Windows.MessageBoxButton]::YesNo,
             [Windows.MessageBoxImage]::Question
@@ -11321,9 +11534,9 @@ function Show-CliAudit {
     }
 }
 
-if ($AuditOnly)  { Show-CliAudit; return }
-if ($ApplyAll)   { Write-Host (Invoke-FullCs2OptimizeAction); return }
-if ($ApplyGpuOC) { Write-Host (Invoke-SmartGpuOverclockAction); return }
+if ($AuditOnly)  { if (Test-IsAdmin) { $null = Invoke-RemediateLegacyUnsafeOcTasks }; Show-CliAudit; return }
+if ($ApplyAll)   { if (Test-IsAdmin) { $null = Invoke-RemediateLegacyUnsafeOcTasks }; Write-Host (Invoke-FullCs2OptimizeAction); return }
+if ($ApplyGpuOC) { if (Test-IsAdmin) { $null = Invoke-RemediateLegacyUnsafeOcTasks }; Write-Host (Invoke-SmartGpuOverclockAction); return }
 if ($Revert)     { Write-Host (Invoke-FactoryRevertAction); return }
 if ($TestNetEngine) {
     Write-Host "=== Testing WindowsHero v$($script:Version) Tab 2 Network & Bufferbloat Engine ===" -ForegroundColor Cyan
