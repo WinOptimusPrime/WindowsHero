@@ -13,7 +13,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="WindowsHero" />
   <meta property="og:url" content="https://winoptimusprime.github.io/WindowsHero/" />
-  <meta property="og:title" content="WindowsHero — Maximize FPS. Live NET LAB. Zero Bloat. 100% Revert." />
+  <meta property="og:title" content="WindowsHero — Maximize FPS Without the Windows Bloat" />
   <meta property="og:description" content="Single-file open-source Windows 11 gaming studio for CS2, Valorant, Apex, Fortnite &amp; all FPS games: 1-click reversible OS tuning, live Bufferbloat &amp; Server Route Lab, anti-cheat-safe BIOS/RAM telemetry, and zero-Afterburner GPU Auto-OC." />
   <meta property="og:image" content="https://winoptimusprime.github.io/WindowsHero/assets/windowshero-hero.jpg" />
   <meta property="og:image:width" content="1920" />
@@ -148,7 +148,11 @@
       font-size: clamp(2.2rem, 4.6vw, 3.7rem); font-weight: 800; line-height: 1.08;
       letter-spacing: -0.04em; max-width: 960px; margin: 0 auto 16px;
       background: linear-gradient(180deg, #FFFFFF 36%, #A1A1AA 100%);
-      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+      -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .h1-accent {
+      background: linear-gradient(95deg, #818CF8 0%, #34D399 100%);
+      -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
     }
     .hero-sub {
       font-size: 1.05rem; color: var(--text-2); max-width: 740px; margin: 0 auto 22px;
@@ -610,7 +614,7 @@
         <span class="eyebrow-dot"></span>
         <span data-i18n="hero_eyebrow">OPEN SOURCE • ZERO KERNEL DRIVERS • VAC / FACEIT / VANGUARD / EAC SAFE</span>
       </div>
-      <h1 data-i18n="hero_h1">Maximize FPS. Low Ping. Zero Bloat.</h1>
+      <h1 data-i18n-html="hero_h1"><span class="h1-accent">Maximize FPS</span> Without the Windows Bloat</h1>
       <p class="hero-sub" data-i18n-html="hero_sub">
         Stop paying $50 for sketchy Windows batch scripts. <strong>WindowsHero</strong> is one auditable PowerShell studio for
         <strong>every Windows 11 gaming PC</strong> — combining <strong>1-click reversible OS &amp; multi-game tuning</strong>,
@@ -1793,7 +1797,7 @@
     const esDict = {
       nav_prev: 'Vista Interactiva', nav_opt: 'Optimizaciones', nav_oc: 'GPU Auto-OC', nav_bios: 'BIOS y RAM', nav_faq: 'Seguridad y FAQ',
       hero_eyebrow: 'CÓDIGO ABIERTO • CERO DRIVERS KERNEL • SEGURO VAC / FACEIT / VANGUARD / EAC',
-      hero_h1: 'Maximiza tus FPS. Ping Bajo. Cero Relleno.',
+      hero_h1: '<span class="h1-accent">Maximiza tus FPS</span> sin el Relleno de Windows',
       hero_sub: 'Deja de pagar 50$ por scripts opacos de Windows. <strong>WindowsHero</strong> es un estudio PowerShell auditable para <strong>cualquier PC gaming con Windows 11</strong> — con <strong>ajuste OS y multi-juego reversible en 1 clic</strong>, <strong>laboratorio de bufferbloat y rutas en vivo</strong>, <strong>telemetría BIOS/RAM sin WinRing0</strong> y <strong>Auto-OC nativo NVIDIA NVML + AMD ADLX sin Afterburner</strong>.',
       cmd_bar: 'PowerShell 5.1+ · Administrador · Inspecciona Primero',
       copy_btn: 'Copiar',
